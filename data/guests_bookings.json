@@ -1,0 +1,42 @@
+[
+  {
+    "guest_id": "G001",
+    "name": "Aarav Mehta",
+    "room": "102",
+    "check_in_date": "2026-12-01",
+    "check_out_date": "2026-12-04",
+    "status": "checked-out"
+  },
+  {
+    "guest_id": "G002",
+    "name": "Priya Nair",
+    "room": "201",
+    "check_in_date": "2026-12-09",
+    "check_out_date": "2026-12-12",
+    "status": "booked"
+  },
+  {
+    "guest_id": "G003",
+    "name": "Rohan Kapoor",
+    "room": "305",
+    "check_in_date": "2026-12-05",
+    "check_out_date": "2026-12-08",
+    "status": "checked-in"
+  },
+  {
+    "guest_id": "G004",
+    "name": "Elena Vance",
+    "room": "204",
+    "check_in_date": "2026-12-06",
+    "check_out_date": "2026-12-09",
+    "status": "checked-in"
+  },
+  {
+    "guest_id": "G005",
+    "name": "Kabir Sharma",
+    "room": "308",
+    "check_in_date": "2026-12-08",
+    "check_out_date": "2026-12-10",
+    "status": "booked"
+  }
+]

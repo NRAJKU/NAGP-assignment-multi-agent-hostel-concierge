@@ -1,0 +1,58 @@
+[
+  {
+    "item_id": "M001",
+    "name": "Veg Sandwich",
+    "price": 6.50,
+    "allergens": ["gluten", "dairy"],
+    "stock": 8,
+    "meal_categories": ["breakfast", "all_day"]
+  },
+  {
+    "item_id": "M002",
+    "name": "Coffee",
+    "price": 3.00,
+    "allergens": [],
+    "stock": 15,
+    "meal_categories": ["breakfast", "all_day"]
+  },
+  {
+    "item_id": "M003",
+    "name": "Peanut Butter Toast",
+    "price": 4.50,
+    "allergens": ["peanuts", "gluten"],
+    "stock": 5,
+    "meal_categories": ["breakfast"]
+  },
+  {
+    "item_id": "M004",
+    "name": "Masala Omelette",
+    "price": 5.50,
+    "allergens": ["eggs"],
+    "stock": 0,
+    "meal_categories": ["breakfast"]
+  },
+  {
+    "item_id": "M005",
+    "name": "Masala Chai",
+    "price": 2.50,
+    "allergens": ["dairy"],
+    "stock": 12,
+    "meal_categories": ["breakfast", "all_day"]
+  },
+  {
+    "item_id": "M006",
+    "name": "Paneer Wrap",
+    "price": 7.50,
+    "allergens": ["gluten", "dairy"],
+    "stock": 6,
+    "meal_categories": ["lunch", "dinner"]
+  },
+  {
+    "item_id": "M007",
+    "name": "Vegetable Biryani",
+    "price": 9.00,
+    "allergens": [],
+    "stock": 4,
+    "meal_categories": ["lunch", "dinner"]
+  }
+]

@@ -55,6 +55,9 @@ class RequestState:
     trusted_context: TrustedContext
     budget_tracker: BudgetTracker
     paused_action: PendingActionRecord | None = None
+    paused_message: str | None = None
+    terminal_error: BaseException | None = None
+    proposal_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass(slots=True)

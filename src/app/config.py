@@ -85,6 +85,8 @@ class AppSettings(BaseModel):
     approval_ttl_seconds: int = Field(default=900, ge=1)
     approval_gated_tools: frozenset[str] = Field(default=APPROVAL_GATED_TOOLS_DEFAULT)
     budgets: BudgetConfig = Field(default_factory=BudgetConfig)
+    model_name: str = Field(default="gemini-2.5-flash", min_length=1)
+    max_history_turns: int = Field(default=20, ge=1)
 
     def to_mcp_security_config(self) -> McpSecurityConfig:
         return McpSecurityConfig(
@@ -135,4 +137,6 @@ class AppSettings(BaseModel):
             approval_grant_secret=os.environ["MCP_APPROVAL_GRANT_SECRET"],
             approval_ttl_seconds=int(os.environ.get("APPROVAL_TTL_SECONDS", "900")),
             budgets=budgets,
+            model_name=os.environ.get("CONCIERGE_MODEL", "gemini-2.5-flash"),
+            max_history_turns=int(os.environ.get("CONCIERGE_MAX_HISTORY_TURNS", "20")),
         )

@@ -36,17 +36,17 @@ flowchart LR
 
 ### 2.2 Repository Layout (Current vs. Planned Implementation)
 
-> **Current Status (Phase 2 Complete)**: `pyproject.toml`, `.gitignore`, `data/*.json`, `src/domain/*`, `tests/phase1_poc/*`, and `tests/unit/*` exist. `src/app/`, `src/agents/`, `src/mcp_server/`, and `tests/integration|security|e2e/` remain planned for Phases 3–6.
+> **Current Status (Phase 5 Implemented)**: Phases 1–5 are implemented across `pyproject.toml`, `data/*.json`, `src/domain/`, `src/mcp_server/`, `src/app/`, `src/agents/`, and deterministic `tests/phase1_poc/`, `tests/unit/`, and `tests/integration/`. Live Gemini deliverables (`DEL-003`–`DEL-005`) and `README.md` completion remain planned for Phase 6.
 
 ```text
 Hostel-Concierge/
 ├── Assignment- Band 3.2 plus.pdf   # [Existing] Original assignment specification
 ├── GEMINI.md                       # [Existing] Permanent coding & safety rules
 ├── README.md                       # [Existing] Repository overview
-├── pyproject.toml                  # [Existing Phase 2] Dependency pins & pytest config
-├── .gitignore                      # [Existing Phase 2] Ignore venv, caches, runtime SQLite & logs
-├── .env.example                    # [Planned Phase 5] Env template (never commit .env)
-├── data/                           # [Existing Phase 2] Canonical plain JSON seed fixtures
+├── pyproject.toml                  # [Phase 2] Dependency pins & pytest config
+├── .gitignore                      # [Phase 2] Ignore venv, caches, runtime SQLite & logs
+├── .env.example                    # [Planned Phase 6] Env template (never commit .env)
+├── data/                           # [Phase 2] Canonical plain JSON seed fixtures
 │   ├── guests_bookings.json
 │   ├── menu.json
 │   └── kitchen_hours.json
@@ -59,34 +59,37 @@ Hostel-Concierge/
 │   ├── test-strategy.md
 │   └── specification-change-log.md
 ├── src/
-│   ├── __init__.py                 # [Existing Phase 2]
-│   ├── domain/                     # [Existing Phase 2] Pure models, services & SQLite repository
+│   ├── __init__.py                 # [Phase 2]
+│   ├── domain/                     # [Phase 2/4] Pure models, services & SQLite repository
 │   │   ├── __init__.py
 │   │   ├── models.py
 │   │   ├── repository.py           # aiosqlite ACID store (BEGIN IMMEDIATE), JSON seed loader & IdempotencyExecutionLog
 │   │   ├── booking_service.py      # Booking business validation & state updates
 │   │   └── kitchen_service.py      # Kitchen hours (Asia/Kolkata), menu, stock validation & order placement
-│   ├── config.py                   # [Planned Phase 4] Typed Settings (models, limits, approval config, MCP URL, host secret)
-│   ├── context.py                  # [Planned Phase 4] TrustedContext, RequestState, BudgetTracker binding
-│   ├── app/                        # [Planned Phases 4-5] FastAPI host, approval engine & guards
-│   │   ├── api.py
-│   │   ├── concierge_service.py
-│   │   ├── approval_manager.py
-│   │   ├── guards.py
-│   │   └── audit.py
-│   ├── agents/                     # [Planned Phase 5] ADK agents & callbacks
-│   │   ├── orchestrator.py
-│   │   ├── booking_specialist.py
-│   │   ├── kitchen_specialist.py
-│   │   └── callbacks.py
-│   └── mcp_server/                 # [Planned Phase 3] MCP server wrapping src/domain services
-│       └── server.py
+│   ├── app/                        # [Phase 4/5] FastAPI host, approval engine, config, context & guards
+│   │   ├── __init__.py
+│   │   ├── api.py                  # FastAPI lifespan, /health, /ready, /api/v1/sessions, /chat, /approvals
+│   │   ├── approval_manager.py     # Durable HITL pause/resume, atomic execution claims & MCP grant minting
+│   │   ├── audit.py                # Structured JSON AuditLogger
+│   │   ├── config.py               # Typed AppSettings & BudgetConfig
+│   │   ├── context.py              # TrustedContext, RequestState, TrustedSessionStore & ContextVars
+│   │   └── guards.py               # BudgetTracker, ToolAuthorizationGuard & RoomIsolationGuard
+│   ├── agents/                     # [Phase 5] ADK multi-agent orchestration, specialists & callbacks
+│   │   ├── __init__.py
+│   │   ├── orchestrator.py         # OrchestratorAgent wrapping ONLY two AgentTools
+│   │   ├── specialists.py          # BookingSpecialist & KitchenSpecialist with filtered McpToolsets
+│   │   ├── callbacks.py            # ADK before/after model & tool callbacks (budgets, allow-lists, HITL)
+│   │   └── runtime.py              # ConciergeAgentRuntime (ADK App, ResumabilityConfig, Runner, SessionService)
+│   └── mcp_server/                 # [Phase 3] Secured MCP server & HMAC client wrappers wrapping src/domain
+│       ├── __init__.py
+│       ├── client.py               # Per-specialist SpecialistMcpClient & create_specialist_mcp_toolset
+│       ├── security.py             # Dual-credential HMAC auth, NonceReplayCache & single-use ApprovalGrants
+│       └── server.py               # FastMCP / Starlette ASGI server exposing ONLY the 4 business tools
 └── tests/
-    ├── phase1_poc/                 # [Existing Phase 1] ADK + MCP + HMAC compatibility proof
-    ├── unit/                       # [Existing Phase 2] Mock data, repository & domain unit tests
-    ├── integration/                # [Planned Phases 3-5]
-    ├── security/                   # [Planned Phases 4-5]
-    └── e2e/                        # [Planned Phase 6]
+    ├── phase1_poc/                 # [Phase 1] ADK + MCP + HMAC compatibility proof (frozen baseline)
+    ├── unit/                       # [Phases 2-5] Mock data, domain, repository, guards & ADK wiring tests
+    ├── integration/                # [Phases 3-5] MCP protocol, FastAPI app layer & E2E R1-R7 deterministic tests
+    └── e2e/                        # [Planned Phase 6] Live Gemini evaluation captures
 ```
 
 ---
@@ -154,7 +157,7 @@ The Application Layer wraps the ADK `Runner` and owns all deterministic control 
 2. **Budget Lifecycle Across Pause/Resume (`BudgetTracker`)**:
    - Created per `/chat` request (`request_id`) and enforced in ADK `before_model_callback` and `before_tool_callback`.
    - When a turn pauses at `PENDING_APPROVAL`, `PendingAction` persists a `budget_snapshot` of counters consumed so far.
-   - Resuming execution via `/approvals/{action_id}` runs under a separate, strictly bounded **Approval-Execution Budget** (`max_mcp_execute_calls = 1`, `max_resume_model_calls = 1` if ADK resumes) so paused approvals never reset or bypass limits.
+   - Resuming execution via `/approvals/{action_id}` runs under a separate, strictly bounded **Approval-Execution Budget** (`max_execution_attempts_per_action = 1`). Note: `BudgetConfig.max_approval_resume_model_calls` is currently unused because `/api/v1/approvals/{action_id}` dispatches frozen, pre-validated arguments directly through `ApprovalManager` without invoking an LLM.
 3. **Supported ADK Pause/Resume & Idempotent Execution (`ApprovalManager` + `PendingActionStore`)**:
    - Intercepts calls to `APPROVAL_GATED_TOOLS` (`request_booking_action`, `place_kitchen_order`), validates via MCP (`X-Execution-Phase: validate`), persists `PendingAction` with a unique `idempotency_key`, and pauses the conversation using a **supported ADK pause/resume mechanism** (see §9 Phase 1 Compatibility Proof: ADK `ResumabilityConfig` + `ToolContext.request_confirmation` if `AgentTool` bubbling succeeds, or a **non-throwing structured-dict callback return** + callback short-circuit so ADK `SessionService` `function_call`/`function_response` pairing is never corrupted).
    - On guest approval, `ApprovalManager` executes the persisted payload directly via signed MCP call (`X-Execution-Phase: execute`, single-use `X-Approval-Grant-Id`, `X-Idempotency-Key`), backed by a durable `IdempotencyExecutionLog` for crash recovery.
@@ -231,6 +234,25 @@ sequenceDiagram
 
 1. **Turn 1**: Guest sends `"Is the kitchen open now?"`. `OrchestratorAgent` saves the user turn in `SessionManager`, delegates a complete instruction to `KitchenSpecialist`, receives status via `get_menu_and_status`, and saves the assistant reply in `SessionManager`.
 2. **Turn 2**: Guest sends `"and what's on the menu?"`. `OrchestratorAgent` loads Turn 1 from `SessionManager`, resolves the elliptical reference (`"what's on the Sunrise Hostel kitchen menu"`), and issues a **new self-contained delegation** to `KitchenSpecialist` (which still has zero chat history). `KitchenSpecialist` calls `get_menu_and_status` and returns menu items, prices, allergens, and stock.
+
+### 6.4 Runtime Lifecycle & Callback Architecture (Phase 5 Implemented)
+
+- **ADK App & Runner (`src/agents/runtime.py`)**: `ConciergeAgentRuntime` initializes `App(name="sunrise_hostel_concierge", root_agent=OrchestratorAgent, resumability_config=ResumabilityConfig(is_resumable=True))` and `Runner(app=..., session_service=InMemorySessionService())`. Per-session `asyncio.Lock` instances serialize turns on the same `session_id` while allowing concurrent independent guest sessions.
+- **Orchestrator & Specialist Separation (`src/agents/orchestrator.py`, `src/agents/specialists.py`)**:
+  - `OrchestratorAgent` binds **only** `AgentTool(booking_specialist)` and `AgentTool(kitchen_specialist)`. Because `AgentTool` executes each child agent inside an isolated nested session (`_NestedRunner`), specialists never receive orchestrator conversation history.
+  - `BookingSpecialist` binds only `create_specialist_mcp_toolset("booking_specialist", ...)` (`tool_filter=["get_my_booking", "request_booking_action"]`) signed with `booking_specialist_secret`.
+  - `KitchenSpecialist` binds only `create_specialist_mcp_toolset("kitchen_specialist", ...)` (`tool_filter=["get_menu_and_status", "place_kitchen_order"]`) signed with `kitchen_specialist_secret`.
+- **Code-Enforced Callbacks (`src/agents/callbacks.py`)**:
+  - `before_model_callback`: Enforces `BudgetTracker.consume_model_call(...)` per agent, applies `_trim_contents_window(..., max_history_turns)` on the orchestrator without splitting function-response pairs, and short-circuits when `RequestState.paused_action` is populated.
+  - `before_tool_callback`: Runs `ToolAuthorizationGuard.validate_call(...)` (blocking cross-tool calls and forbidden identity arguments), enforces `BudgetTracker.consume_tool_call(...)` / specialist caps, and intercepts approval-gated calls (`request_booking_action`, `place_kitchen_order`) under `RequestState.proposal_lock` so at most one pending approval proposal is accepted per request. `ConciergeAgentRuntime` binds and resets `mcp_client_context_headers` once around the outer `Runner.run_async(...)` scope.
+  - **Interrupted Turn History Repair**: When a mid-turn `BudgetExceededError` or `GuardSecurityError` aborts `Runner.run_async(...)`, `ConciergeAgentRuntime._repair_incomplete_session_history(...)` repairs any unmatched `FunctionCall` via `InMemorySessionService.append_event(...)` with a matching safe error `FunctionResponse` (matching exact call `id` and `name`) once so follow-up turns on that `session_id` stay structurally valid.
+- **FastAPI Integration (`src/app/api.py`)**: `create_app(..., agent_models=...)` binds `ConciergeAgentRuntime.run_chat_turn` as the default `/api/v1/chat` turn handler during lifespan startup, syncs `/api/v1/approvals/{action_id}` and `/chat` cancel/expire decisions into ADK session history via `sync_approval_decision(...)`, and closes the `Runner` and specialist `McpToolset` connections before shutting down the managed MCP server.
+- **Approval Execution Budget Note**: `BudgetConfig.max_approval_resume_model_calls` is currently unused because `/api/v1/approvals/{action_id}` executes frozen, validated arguments directly through `ApprovalManager` without invoking an LLM.
+- **Process Restart Limitations (Consistent with §5.1)**:
+  - ADK `InMemorySessionService` conversation history is process-local.
+  - `TrustedSessionStore` session bindings and turn logs are process-local.
+  - SQLite pending approvals (`pending_actions`) and execution/idempotency records (`idempotency_execution_log`) survive process restart (with `reconcile_on_startup()` reconciling stale `EXECUTING` actions).
+  - Guests must recreate the application/ADK session after a restart (`POST /api/v1/sessions` or `/api/v1/chat`), and existing pending approvals may require session recreation before they can be accessed through `/api/v1/approvals/{action_id}` per the Phase 4 contract.
 
 ---
 

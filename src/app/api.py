@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 import uvicorn
 
+from src.agents.runtime import AgentModels, ConciergeAgentRuntime
 from src.app.approval_manager import ApprovalError, ApprovalManager
 from src.app.audit import AuditLogger
 from src.app.config import AppSettings
@@ -72,6 +73,7 @@ class AppContainer:
     approval_manager: ApprovalManager
     room_guard: RoomIsolationGuard
     mcp_url: str
+    agent_runtime: ConciergeAgentRuntime | None = None
     is_ready: bool = False
 
 
@@ -106,6 +108,7 @@ def create_app(
     manage_mcp_server: bool = True,
     principal_resolver: Callable[[Request], tuple[str, str]] | None = None,
     turn_handler: TurnHandler | None = None,
+    agent_models: AgentModels | None = None,
     clock: Callable[[], datetime] | None = None,
     epoch_clock: Callable[[], float] | None = None,
 ) -> FastAPI:
@@ -115,7 +118,6 @@ def create_app(
     resolve_principal = principal_resolver or (
         lambda _req: (settings.default_guest_id, settings.default_room_number)
     )
-    active_turn_handler = turn_handler or _default_phase4_turn_handler
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -169,6 +171,16 @@ def create_app(
         )
         await approval_manager.reconcile_on_startup()
 
+        agent_runtime: ConciergeAgentRuntime | None = None
+        if turn_handler is None:
+            agent_runtime = ConciergeAgentRuntime(
+                settings=settings,
+                mcp_url=effective_mcp_url,
+                approval_manager=approval_manager,
+                audit_logger=audit_logger,
+                agent_models=agent_models,
+            )
+
         container = AppContainer(
             settings=settings,
             repository=repo,
@@ -177,6 +189,7 @@ def create_app(
             approval_manager=approval_manager,
             room_guard=room_guard,
             mcp_url=effective_mcp_url,
+            agent_runtime=agent_runtime,
             is_ready=True,
         )
         app.state.container = container
@@ -184,6 +197,8 @@ def create_app(
             yield
         finally:
             container.is_ready = False
+            if agent_runtime is not None:
+                await agent_runtime.close()
             if mcp_uvicorn_server is not None and mcp_task is not None:
                 mcp_uvicorn_server.should_exit = True
                 await mcp_task
@@ -355,6 +370,14 @@ def create_app(
             decision=payload.decision,
             trusted_context=ctx,
         )
+        if container.agent_runtime is not None:
+            await container.agent_runtime.sync_approval_decision(
+                session_id=payload.session_id,
+                guest_id=guest_id,
+                action_id=outcome.action_id,
+                status=outcome.status,
+                message=outcome.message,
+            )
         return {
             "status": outcome.status,
             "action_id": outcome.action_id,
@@ -408,6 +431,19 @@ def create_app(
                 message=payload.message,
                 trusted_context=ctx,
             )
+            if (
+                paused is not None
+                and paused.action_id
+                and paused.status in {"cancelled", "expired"}
+                and container.agent_runtime is not None
+            ):
+                await container.agent_runtime.sync_approval_decision(
+                    session_id=session.session_id,
+                    guest_id=guest_id,
+                    action_id=paused.action_id,
+                    status=paused.status,
+                    message=paused.message,
+                )
             if paused is not None and not paused.unlocked:
                 await container.audit_logger.emit(
                     "REQUEST_COMPLETED",
@@ -427,7 +463,16 @@ def create_app(
             await container.room_guard.check_text(text=payload.message, context=ctx)
 
             try:
-                response_data = await active_turn_handler(
+                effective_turn_handler = (
+                    turn_handler
+                    if turn_handler is not None
+                    else (
+                        container.agent_runtime.run_chat_turn
+                        if container.agent_runtime is not None
+                        else _default_phase4_turn_handler
+                    )
+                )
+                response_data = await effective_turn_handler(
                     payload.message,
                     ctx,
                     budget_tracker,

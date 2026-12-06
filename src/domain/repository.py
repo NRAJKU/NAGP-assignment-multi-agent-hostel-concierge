@@ -8,6 +8,7 @@ import contextlib
 from datetime import UTC, date, datetime
 import hmac
 import json
+import logging
 from pathlib import Path
 from typing import Any
 import uuid
@@ -27,6 +28,8 @@ from src.domain.models import (
     ResolvedOrderLine,
     TERMINAL_PENDING_STATES,
 )
+
+logger = logging.getLogger(__name__)
 
 _ALLOWED_TRANSITIONS: dict[PendingActionState, frozenset[PendingActionState]] = {
     PendingActionState.PENDING_APPROVAL: frozenset({
@@ -456,68 +459,176 @@ class SQLiteConciergeRepository:
             row = await cur.fetchone()
         return self._row_to_pending_action(row) if row is not None else None
 
+    async def get_active_pending_action_for_session(self, session_id: str) -> PendingActionRecord | None:
+        """Returns the active paused or in-flight action for session_id, if any."""
+        conn = self._require_conn()
+        async with self._lock:
+            cur = await conn.execute(
+                """
+                SELECT * FROM pending_actions
+                WHERE session_id = ? AND state IN (?, ?, ?)
+                ORDER BY created_at DESC LIMIT 1;
+                """,
+                (
+                    session_id,
+                    PendingActionState.PENDING_APPROVAL.value,
+                    PendingActionState.APPROVED.value,
+                    PendingActionState.EXECUTING.value,
+                ),
+            )
+            row = await cur.fetchone()
+        return self._row_to_pending_action(row) if row is not None else None
+
+    async def list_pending_actions_for_session(self, session_id: str) -> list[PendingActionRecord]:
+        conn = self._require_conn()
+        async with self._lock:
+            cur = await conn.execute(
+                "SELECT * FROM pending_actions WHERE session_id = ? ORDER BY created_at DESC;",
+                (session_id,),
+            )
+            rows = await cur.fetchall()
+        return [self._row_to_pending_action(r) for r in rows]
+
+    async def ping(self) -> bool:
+        conn = self._require_conn()
+        async with self._lock:
+            cur = await conn.execute("SELECT 1;")
+            row = await cur.fetchone()
+        return row is not None and int(row[0]) == 1
+
     async def transition_pending_action(
         self,
         action_id: str,
         *,
         to_state: PendingActionState,
         guest_id: str,
+        session_id: str | None = None,
         grant_id: str | None = None,
         now: datetime | None = None,
     ) -> PendingActionRecord:
         """Atomically validates and transitions a PendingAction without mutating business data."""
         current_time = now or _utc_now()
-        async with self._transaction() as conn:
-            cur = await conn.execute("SELECT * FROM pending_actions WHERE action_id = ?;", (action_id,))
-            row = await cur.fetchone()
-            if row is None:
-                raise DomainError("PENDING_ACTION_NOT_FOUND", f"Pending action {action_id} not found.")
-            record = self._row_to_pending_action(row)
-            if record.guest_id != guest_id:
-                raise DomainError("UNAUTHORIZED_APPROVAL_GUEST", "Guest cannot decide another guest's action.")
+        try:
+            async with self._transaction() as conn:
+                cur = await conn.execute("SELECT * FROM pending_actions WHERE action_id = ?;", (action_id,))
+                row = await cur.fetchone()
+                if row is None:
+                    raise DomainError("PENDING_ACTION_NOT_FOUND", f"Pending action {action_id} not found.")
+                record = self._row_to_pending_action(row)
+                if record.guest_id != guest_id or (session_id is not None and record.session_id != session_id):
+                    raise DomainError("UNAUTHORIZED_APPROVAL_GUEST", "Guest cannot decide another guest's action.")
 
-            if record.state == PendingActionState.PENDING_APPROVAL and current_time > record.expires_at:
+                if record.state == PendingActionState.PENDING_APPROVAL and current_time > record.expires_at:
+                    await conn.execute(
+                        "UPDATE pending_actions SET state = ?, decided_at = ? WHERE action_id = ?;",
+                        (PendingActionState.EXPIRED.value, current_time.isoformat(), action_id),
+                    )
+                    if to_state != PendingActionState.EXPIRED:
+                        raise DomainError("ACTION_EXPIRED", f"Pending action {action_id} has expired.")
+                    record.state = PendingActionState.EXPIRED
+                    record.decided_at = current_time
+                    return record
+
+                allowed = _ALLOWED_TRANSITIONS.get(record.state, frozenset())
+                if to_state not in allowed:
+                    raise DomainError(
+                        "INVALID_STATE_TRANSITION",
+                        f"Cannot transition action {action_id} from {record.state.value} to {to_state.value}.",
+                    )
+
+                decided_at = record.decided_at or current_time
+                next_grant = grant_id if grant_id is not None else record.grant_id
+                next_attempts = (
+                    record.execution_attempts + 1
+                    if to_state == PendingActionState.EXECUTING
+                    else record.execution_attempts
+                )
                 await conn.execute(
-                    "UPDATE pending_actions SET state = ?, decided_at = ? WHERE action_id = ?;",
-                    (PendingActionState.EXPIRED.value, current_time.isoformat(), action_id),
+                    """
+                    UPDATE pending_actions
+                    SET state = ?, decided_at = ?, decision_by_guest_id = ?, grant_id = ?, execution_attempts = ?
+                    WHERE action_id = ?;
+                    """,
+                    (
+                        to_state.value,
+                        decided_at.isoformat(),
+                        guest_id,
+                        next_grant,
+                        next_attempts,
+                        action_id,
+                    ),
                 )
-                if to_state != PendingActionState.EXPIRED:
+                cur2 = await conn.execute("SELECT * FROM pending_actions WHERE action_id = ?;", (action_id,))
+                return self._row_to_pending_action(await cur2.fetchone())
+        except DomainError as exc:
+            if exc.error_code == "ACTION_EXPIRED":
+                await self._mark_expired_safely(action_id=action_id, now=current_time)
+            raise
+
+    async def claim_approval_for_execution(
+        self,
+        action_id: str,
+        *,
+        guest_id: str,
+        session_id: str | None = None,
+        grant_id: str,
+        max_execution_attempts: int = 1,
+        now: datetime | None = None,
+    ) -> PendingActionRecord:
+        """Atomically validates approval and claims EXECUTING in one transaction (logical APPROVED->EXECUTING)."""
+        current_time = now or _utc_now()
+        try:
+            async with self._transaction() as conn:
+                cur = await conn.execute("SELECT * FROM pending_actions WHERE action_id = ?;", (action_id,))
+                row = await cur.fetchone()
+                if row is None:
+                    raise DomainError("PENDING_ACTION_NOT_FOUND", f"Pending action {action_id} not found.")
+                record = self._row_to_pending_action(row)
+                if record.guest_id != guest_id or (session_id is not None and record.session_id != session_id):
+                    raise DomainError("UNAUTHORIZED_APPROVAL_GUEST", "Guest cannot decide another guest's action.")
+
+                if record.state == PendingActionState.PENDING_APPROVAL and current_time > record.expires_at:
                     raise DomainError("ACTION_EXPIRED", f"Pending action {action_id} has expired.")
-                record.state = PendingActionState.EXPIRED
-                record.decided_at = current_time
-                return record
 
-            allowed = _ALLOWED_TRANSITIONS.get(record.state, frozenset())
-            if to_state not in allowed:
-                raise DomainError(
-                    "INVALID_STATE_TRANSITION",
-                    f"Cannot transition action {action_id} from {record.state.value} to {to_state.value}.",
+                if record.state != PendingActionState.PENDING_APPROVAL:
+                    raise DomainError(
+                        "INVALID_STATE_TRANSITION",
+                        f"Cannot approve action {action_id} from state {record.state.value}.",
+                    )
+                if record.execution_attempts >= max_execution_attempts:
+                    raise DomainError(
+                        "EXECUTION_BUDGET_EXCEEDED",
+                        f"Execution attempt limit ({max_execution_attempts}) exceeded for {action_id}.",
+                    )
+
+                upd = await conn.execute(
+                    """
+                    UPDATE pending_actions
+                    SET state = ?, decided_at = COALESCE(decided_at, ?),
+                        decision_by_guest_id = ?, grant_id = ?, execution_attempts = execution_attempts + 1
+                    WHERE action_id = ? AND state = ? AND execution_attempts < ?;
+                    """,
+                    (
+                        PendingActionState.EXECUTING.value,
+                        current_time.isoformat(),
+                        guest_id,
+                        grant_id,
+                        action_id,
+                        PendingActionState.PENDING_APPROVAL.value,
+                        max_execution_attempts,
+                    ),
                 )
-
-            decided_at = record.decided_at or current_time
-            next_grant = grant_id if grant_id is not None else record.grant_id
-            next_attempts = (
-                record.execution_attempts + 1
-                if to_state == PendingActionState.EXECUTING
-                else record.execution_attempts
-            )
-            await conn.execute(
-                """
-                UPDATE pending_actions
-                SET state = ?, decided_at = ?, decision_by_guest_id = ?, grant_id = ?, execution_attempts = ?
-                WHERE action_id = ?;
-                """,
-                (
-                    to_state.value,
-                    decided_at.isoformat(),
-                    guest_id,
-                    next_grant,
-                    next_attempts,
-                    action_id,
-                ),
-            )
-            cur2 = await conn.execute("SELECT * FROM pending_actions WHERE action_id = ?;", (action_id,))
-            return self._row_to_pending_action(await cur2.fetchone())
+                if upd.rowcount != 1:
+                    raise DomainError(
+                        "INVALID_STATE_TRANSITION",
+                        f"Concurrent state change prevented claiming action {action_id}.",
+                    )
+                cur2 = await conn.execute("SELECT * FROM pending_actions WHERE action_id = ?;", (action_id,))
+                return self._row_to_pending_action(await cur2.fetchone())
+        except DomainError as exc:
+            if exc.error_code == "ACTION_EXPIRED":
+                await self._mark_expired_safely(action_id=action_id, now=current_time)
+            raise
 
     async def _preflight_idempotency_and_action(
         self,
@@ -956,12 +1067,12 @@ class SQLiteConciergeRepository:
             )
 
     async def reconcile_stale_executing_actions(self) -> list[PendingActionRecord]:
-        """Crash recovery: reconciles EXECUTING rows against IdempotencyExecutionLog without re-executing."""
+        """Crash recovery: reconciles stale APPROVED/EXECUTING rows against IdempotencyExecutionLog without re-executing."""
         reconciled: list[PendingActionRecord] = []
         async with self._transaction() as conn:
             cur = await conn.execute(
-                "SELECT * FROM pending_actions WHERE state = ?;",
-                (PendingActionState.EXECUTING.value,),
+                "SELECT * FROM pending_actions WHERE state IN (?, ?);",
+                (PendingActionState.APPROVED.value, PendingActionState.EXECUTING.value),
             )
             rows = await cur.fetchall()
             for row in rows:
@@ -972,18 +1083,48 @@ class SQLiteConciergeRepository:
                 )
                 idem_row = await cur_idem.fetchone()
                 if idem_row is not None:
-                    await conn.execute(
-                        """
-                        UPDATE pending_actions
-                        SET state = ?, grant_consumed = 1, execution_result_json = ?
-                        WHERE action_id = ?;
-                        """,
-                        (
-                            PendingActionState.COMPLETED.value,
-                            idem_row["result_json"],
-                            record.action_id,
-                        ),
+                    id_matches = (
+                        idem_row["idempotency_key"] == record.idempotency_key
+                        and idem_row["action_id"] == record.action_id
+                        and idem_row["guest_id"] == record.guest_id
+                        and idem_row["room_number"] == record.room_number
+                        and idem_row["tool_name"] == record.tool_name
+                        and idem_row["payload_hash"] == record.payload_hash
                     )
+                    stored_grant = idem_row["grant_id"]
+                    grant_matches = bool(
+                        record.grant_id
+                        and stored_grant
+                        and hmac.compare_digest(stored_grant, record.grant_id)
+                    )
+                    if id_matches and grant_matches:
+                        await conn.execute(
+                            """
+                            UPDATE pending_actions
+                            SET state = ?, grant_consumed = 1, execution_result_json = ?
+                            WHERE action_id = ?;
+                            """,
+                            (
+                                PendingActionState.COMPLETED.value,
+                                idem_row["result_json"],
+                                record.action_id,
+                            ),
+                        )
+                    else:
+                        logger.error(
+                            "Startup reconciliation detected idempotency identity/grant mismatch; "
+                            "marking action FAILED instead of COMPLETED (action_id=%s, idempotency_key=%s, "
+                            "idem_action_id=%s, grant_present=%s, grant_match=%s).",
+                            record.action_id,
+                            record.idempotency_key,
+                            idem_row["action_id"],
+                            bool(record.grant_id and stored_grant),
+                            grant_matches,
+                        )
+                        await conn.execute(
+                            "UPDATE pending_actions SET state = ? WHERE action_id = ?;",
+                            (PendingActionState.FAILED.value, record.action_id),
+                        )
                 else:
                     await conn.execute(
                         "UPDATE pending_actions SET state = ? WHERE action_id = ?;",

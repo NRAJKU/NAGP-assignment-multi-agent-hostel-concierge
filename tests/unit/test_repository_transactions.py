@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, date, datetime, timedelta
 import json
+import logging
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import aiosqlite
 import pytest
-import aiosqlite
 import pytest_asyncio
 
 from src.domain.models import (
@@ -758,3 +758,191 @@ async def test_cached_idempotency_grant_binding_and_restart_and_migration(tmp_pa
         assert exc_leg_wrong.value.error_code == "APPROVAL_GRANT_INVALID"
     finally:
         await migrated.close()
+
+
+@pytest.mark.asyncio
+async def test_claim_approval_for_execution_atomicity_and_reconcile_approved_crash(
+    repo: SQLiteConciergeRepository,
+) -> None:
+    """Tests single-transaction PENDING_APPROVAL->EXECUTING claim and APPROVED crash recovery."""
+    now = datetime(2026, 12, 7, 9, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    args = {"action": "check_out", "requested_time": "12:00", "target_date": None, "notes": None}
+
+    # 1. Concurrent claim_approval_for_execution calls: exactly one winner transitions straight to EXECUTING.
+    await repo.create_pending_action(
+        _make_pending_action(
+            action_id="act_claim",
+            idempotency_key="idem_claim",
+            guest_id="G003",
+            room_number="305",
+            tool_name="request_booking_action",
+            tool_arguments=args,
+            state=PendingActionState.PENDING_APPROVAL,
+            now=now,
+        )
+    )
+    res_claims = await asyncio.gather(
+        repo.claim_approval_for_execution(
+            "act_claim", guest_id="G003", session_id="sess_1", grant_id="grant_c1", now=now
+        ),
+        repo.claim_approval_for_execution(
+            "act_claim", guest_id="G003", session_id="sess_1", grant_id="grant_c2", now=now
+        ),
+        return_exceptions=True,
+    )
+    winners = [r for r in res_claims if isinstance(r, PendingActionRecord)]
+    losers = [r for r in res_claims if isinstance(r, DomainError)]
+    assert len(winners) == 1
+    assert winners[0].state == PendingActionState.EXECUTING
+    assert winners[0].execution_attempts == 1
+    assert len(losers) == 1 and losers[0].error_code == "INVALID_STATE_TRANSITION"
+
+    # 2. Defensive startup recovery reconciles any stale APPROVED row cleanly to FAILED if uncommitted.
+    await repo.create_pending_action(
+        _make_pending_action(
+            action_id="act_stale_app",
+            idempotency_key="idem_stale_app",
+            guest_id="G003",
+            room_number="305",
+            tool_name="request_booking_action",
+            tool_arguments=args,
+            state=PendingActionState.APPROVED,
+            grant_id="grant_stale_app",
+            now=now,
+        )
+    )
+    reconciled = await repo.reconcile_stale_executing_actions()
+    reconciled_map = {r.action_id: r.state for r in reconciled}
+    assert reconciled_map["act_claim"] == PendingActionState.FAILED
+    assert reconciled_map["act_stale_app"] == PendingActionState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_reconcile_rejects_mismatched_action_or_grant_identity(
+    repo: SQLiteConciergeRepository,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reconciliation must never mark COMPLETED when action_id or grant_id mismatches idempotency log."""
+    now = datetime(2026, 12, 7, 9, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    args = {"action": "check_out", "requested_time": "12:00", "target_date": None, "notes": None}
+    p_hash = compute_payload_hash(args)
+    sample_result = json.dumps({
+        "applied_action": "check_out",
+        "requested_time": "12:00",
+        "target_date": None,
+        "booking": {
+            "guest_id": "G003",
+            "guest_name": "Rohan Kapoor",
+            "room": "305",
+            "check_in_date": "2026-12-05",
+            "check_out_date": "2026-12-08",
+            "booking_status": "checked-out",
+        },
+    })
+
+    # 1. Mismatched action_id on idempotency row -> conservatively FAILED, not COMPLETED.
+    await repo.create_pending_action(
+        _make_pending_action(
+            action_id="act_mm_action",
+            idempotency_key="idem_mm_action",
+            guest_id="G003",
+            room_number="305",
+            tool_name="request_booking_action",
+            tool_arguments=args,
+            state=PendingActionState.EXECUTING,
+            grant_id="grant_mm_action",
+            now=now,
+        )
+    )
+    # 2. Mismatched grant_id on idempotency row -> conservatively FAILED, not COMPLETED.
+    await repo.create_pending_action(
+        _make_pending_action(
+            action_id="act_mm_grant",
+            idempotency_key="idem_mm_grant",
+            guest_id="G003",
+            room_number="305",
+            tool_name="request_booking_action",
+            tool_arguments=args,
+            state=PendingActionState.EXECUTING,
+            grant_id="grant_expected_1",
+            now=now,
+        )
+    )
+    # 3. Missing grant_id (NULL) on idempotency row -> conservatively FAILED, not COMPLETED.
+    await repo.create_pending_action(
+        _make_pending_action(
+            action_id="act_null_grant",
+            idempotency_key="idem_null_grant",
+            guest_id="G003",
+            room_number="305",
+            tool_name="request_booking_action",
+            tool_arguments=args,
+            state=PendingActionState.EXECUTING,
+            grant_id="grant_expected_2",
+            now=now,
+        )
+    )
+    # 4. Matching action_id, grant_id, and idempotency_key -> reconciles cleanly to COMPLETED.
+    await repo.create_pending_action(
+        _make_pending_action(
+            action_id="act_mm_ok",
+            idempotency_key="idem_mm_ok",
+            guest_id="G003",
+            room_number="305",
+            tool_name="request_booking_action",
+            tool_arguments=args,
+            state=PendingActionState.EXECUTING,
+            grant_id="grant_ok",
+            now=now,
+        )
+    )
+
+    async with repo._transaction() as conn:
+        for idem_key, act_id, g_id in [
+            ("idem_mm_action", "act_different", "grant_mm_action"),
+            ("idem_mm_grant", "act_mm_grant", "grant_wrong"),
+            ("idem_null_grant", "act_null_grant", None),
+            ("idem_mm_ok", "act_mm_ok", "grant_ok"),
+        ]:
+            await conn.execute(
+                """
+                INSERT INTO idempotency_execution_log (
+                    idempotency_key, action_id, tool_name, guest_id, room_number,
+                    payload_hash, grant_id, status, result_json, committed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    idem_key,
+                    act_id,
+                    "request_booking_action",
+                    "G003",
+                    "305",
+                    p_hash,
+                    g_id,
+                    "executed",
+                    sample_result,
+                    now.isoformat(),
+                ),
+            )
+
+    with caplog.at_level(logging.ERROR, logger="src.domain.repository"):
+        reconciled = await repo.reconcile_stale_executing_actions()
+
+    by_id = {r.action_id: r for r in reconciled}
+    assert by_id["act_mm_action"].state == PendingActionState.FAILED
+    assert by_id["act_mm_action"].grant_consumed is False
+    assert by_id["act_mm_action"].execution_result is None
+
+    assert by_id["act_mm_grant"].state == PendingActionState.FAILED
+    assert by_id["act_mm_grant"].grant_consumed is False
+    assert by_id["act_mm_grant"].execution_result is None
+
+    assert by_id["act_null_grant"].state == PendingActionState.FAILED
+    assert by_id["act_null_grant"].grant_consumed is False
+    assert by_id["act_null_grant"].execution_result is None
+
+    assert by_id["act_mm_ok"].state == PendingActionState.COMPLETED
+    assert by_id["act_mm_ok"].grant_consumed is True
+    assert by_id["act_mm_ok"].execution_result is not None
+
+    assert len([r for r in caplog.records if "identity/grant mismatch" in r.getMessage()]) == 3

@@ -161,6 +161,13 @@ The Application Layer wraps the ADK `Runner` and owns all deterministic control 
 4. **Audit Logging (`AuditLogger`)**:
    - Emits structured JSON events for every request start/end, delegation, MCP tool call, validation failure, approval state transition, budget exhaustion, and security block.
 
+### 5.1 Accepted Operational Limitations (Phase 4 Host Layer)
+
+1. **Demo-Only Default Principal Resolution**: By default (`principal_resolver=None`), FastAPI resolves callers to the single configured demo guest (`G003` / Room `305` in `AppSettings`). Production multi-guest deployments **must** supply a trusted authentication `principal_resolver`.
+2. **In-Memory Session Registry vs. Durable Approvals**: `TrustedSessionStore` stores session ownership and turn history in process memory (parallel to ADK `InMemorySessionService`), whereas `PendingActionRecord` and `IdempotencyExecutionLog` persist across restarts in SQLite (`runtime/concierge.db`).
+3. **Post-Restart Session Recreation**: Because pending approval actions persist across restarts while in-memory session registrations do not, a session must be recreated (`POST /api/v1/sessions` or `/api/v1/chat`) after a server restart before `POST /api/v1/approvals/{action_id}` can authorize against that `session_id`.
+4. **Single-Worker Deployment Boundary**: In-process `TrustedSessionStore`, per-action `_action_locks`, `BudgetTracker`, and default single-node SQLite coordination assume a **single Uvicorn worker** (`uvicorn --workers 1`); multi-worker deployments require shared external session, lock, and coordination backing stores.
+
 ---
 
 ## 6. Request & Delegation Flows

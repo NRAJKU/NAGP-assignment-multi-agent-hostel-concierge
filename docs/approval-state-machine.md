@@ -29,7 +29,7 @@ Every approval-tracked workflow instance (`PendingAction` + session turn state) 
 | **`REQUEST_RECEIVED`** | Request | Trusted Application Layer received a guest request and constructed `TrustedContext` + `BudgetTracker`. |
 | **`VALIDATING`** | Request / Action | Specialist invoked an approval-gated tool (`request_booking_action` or `place_kitchen_order`). `ApprovalInterceptor` forwarded the call to the MCP server with `X-Execution-Phase: validate` to check business eligibility without mutating data. |
 | **`PENDING_APPROVAL`** | Persisted `PendingAction` & Session | Validation succeeded (`proposal_ready`). `ApprovalManager` created a persistent `PendingAction` record (`action_id`, `idempotency_key`, `payload_hash`, `budget_snapshot`, `expires_at`), halted further model/tool calls via a supported ADK pause mechanism, and returned the proposed action to the guest. The entire conversation is **paused** awaiting guest decision. |
-| **`APPROVED`** | `PendingAction` | Guest explicitly approved `action_id` within TTL while in `PENDING_APPROVAL`. Transition is atomic (single winner via lock/compare-and-swap). |
+| **`APPROVED`** | `PendingAction` (Logical) | Guest explicitly approved `action_id` within TTL while in `PENDING_APPROVAL`. In the current SQLite implementation, `claim_approval_for_execution()` folds `PENDING_APPROVAL -> APPROVED -> EXECUTING` into one atomic transaction, so `APPROVED` is not normally persisted as a separate intermediate DB row (though startup recovery still handles legacy `APPROVED` rows defensively). Logical approval remains recorded via `decided_at`, `decision_by_guest_id`, `grant_id`, and `APPROVAL_DECIDED`. |
 | **`REJECTED`** | `PendingAction` | Guest explicitly rejected `action_id`. Terminal for execution: no execution grant is ever minted. |
 | **`EXECUTING`** | `PendingAction` | Application Layer minted a single-use `X-Approval-Grant-Id` bound to `(action_id, guest_id, room, payload_hash)` and is invoking the MCP server with `X-Execution-Phase: execute`. |
 | **`COMPLETED`** | `PendingAction` | MCP server verified the grant, re-validated state, committed the mutation atomically, and invalidated the grant. Session returns to `IDLE` for the next turn. |
@@ -53,12 +53,11 @@ stateDiagram-v2
 
     VALIDATING --> PENDING_APPROVAL : Proposal valid -> PendingAction saved;\nconversation PAUSED
 
-    PENDING_APPROVAL --> APPROVED : Guest approves action_id\n(atomic CAS, not expired)
+    PENDING_APPROVAL --> EXECUTING : Guest approves action_id\n(atomic claim; logical APPROVED + grant minted)
     PENDING_APPROVAL --> REJECTED : Guest rejects action_id
     PENDING_APPROVAL --> EXPIRED : TTL exceeded
     PENDING_APPROVAL --> CANCELLED : Guest cancels or supersedes action
 
-    APPROVED --> EXECUTING : Single-use ApprovalGrant minted
     EXECUTING --> COMPLETED : MCP execute succeeds;\nBooking/Order committed
     EXECUTING --> FAILED : Execution-time error\n(e.g. stock depleted since proposal)
 
@@ -77,8 +76,8 @@ stateDiagram-v2
 | `IDLE` | `REQUEST_RECEIVED` | Valid incoming `/chat` request for session with no active `PENDING_APPROVAL` (or explicit handling rule; see §6). |
 | `REQUEST_RECEIVED` | `VALIDATING`, `IDLE` | `VALIDATING` when `before_tool_callback` intercepts an `APPROVAL_GATED_TOOLS` call; `IDLE` when turn completes via read-only tools, clarification, or out-of-scope refusal. |
 | `VALIDATING` | `PENDING_APPROVAL`, `FAILED` | `PENDING_APPROVAL` only if MCP server returns `status: "proposal_ready"`; `FAILED` if domain validation fails or budget/security error occurs. |
-| `PENDING_APPROVAL` | `APPROVED`, `REJECTED`, `EXPIRED`, `CANCELLED` | `APPROVED` only if `guest_id` & `session_id` match, `now <= expires_at`, and CAS succeeds; `REJECTED` on explicit reject; `EXPIRED` on TTL check; `CANCELLED` on explicit cancel. |
-| `APPROVED` | `EXECUTING` | Immediate internal transition after atomic `APPROVED` transition; mints single-use `ApprovalGrant`. |
+| `PENDING_APPROVAL` | `EXECUTING`, `REJECTED`, `EXPIRED`, `CANCELLED` | Approval (`claim_approval_for_execution`) checks `guest_id`, `session_id`, `now <= expires_at`, and `execution_attempts < 1`, then atomically commits `PENDING_APPROVAL -> EXECUTING` with `decided_at`, `decision_by_guest_id`, `grant_id`, and `APPROVAL_DECIDED` audit log (`APPROVED` is logical, not a separate committed DB row). `REJECTED` on explicit reject; `EXPIRED` on TTL check; `CANCELLED` on explicit cancel. |
+| `APPROVED` *(legacy/defensive)* | `EXECUTING`, `COMPLETED`, `FAILED` | Retained solely for defensive startup reconciliation (`reconcile_stale_executing_actions`) against `idempotency_execution_log` if any legacy `APPROVED` row exists on disk. |
 | `EXECUTING` | `COMPLETED`, `FAILED` | `COMPLETED` when MCP server returns `status: "executed"`; `FAILED` if MCP execution returns domain/transport error. |
 | `REJECTED`, `EXPIRED`, `CANCELLED`, `COMPLETED`, `FAILED` | `IDLE` | Session transition back to `IDLE` after appending outcome summary to orchestrator memory. |
 
@@ -168,7 +167,7 @@ To survive the HTTP pause/resume boundary cleanly, `PendingActionStore` persists
      3. **All Other Chat Messages While Paused**: The host **does not** invoke `OrchestratorAgent`, specialists, or tools, and consumes **zero** model/tool budget. It returns `HTTP 200` with `status: "awaiting_approval"`, repeating the active `action_id`, `proposal_summary`, and `expires_at`, instructing the guest to approve, reject, or cancel via `/approvals/{action_id}` (or type `"cancel"`). Free-text chat like `"sounds good"` is **never** treated as implicit approval.
 3. **Approval Correlation & Resume (`PENDING_APPROVAL -> APPROVED -> EXECUTING -> COMPLETED`)**:
    - Guest calls `POST /api/v1/approvals/act_9f8c2d1e` with `{"decision": "approve"}` (authenticated as the same `session_id` and `guest_id`).
-   - `ApprovalManager` acquires the action lock, verifies `state == PENDING_APPROVAL`, verifies `guest_id` and `session_id` match `TrustedContext`, checks `now <= expires_at`, checks `ApprovalExecutionBudget` (`execution_attempts == 0 < MAX_EXECUTION_ATTEMPTS_PER_ACTION = 1`), increments `execution_attempts = 1`, and atomically transitions `PENDING_APPROVAL -> APPROVED -> EXECUTING`.
+   - `ApprovalManager` acquires the action lock, verifies `state == PENDING_APPROVAL`, verifies `guest_id` and `session_id` match `TrustedContext`, checks `now <= expires_at`, checks `ApprovalExecutionBudget` (`execution_attempts == 0 < MAX_EXECUTION_ATTEMPTS_PER_ACTION = 1`), and atomically executes `claim_approval_for_execution()`—persisting `decided_at`, `decision_by_guest_id`, `grant_id`, `execution_attempts = 1`, and `state = EXECUTING` in a single SQLite transaction (eliminating any separate intermediate `APPROVED` DB commit crash window) while emitting `APPROVAL_DECIDED`.
    - `ApprovalManager` mints a single-use `ApprovalGrant` (`grant_id`, bound to `action_id`, `idempotency_key`, `payload_hash`, `guest_id`, `room_number`, `tool_name`).
    - `ApprovalManager` invokes the MCP server directly with Host HMAC Auth, `X-Execution-Phase: execute`, `X-Approval-Grant-Id: <grant_id>`, `X-Idempotency-Key: <idempotency_key>`, trusted identity headers, and the exact persisted `tool_arguments` (never regenerating arguments via LLM).
    - MCP server verifies Host Auth + `ApprovalGrant` + `IdempotencyExecutionLog` inside the repository lock, re-validates domain state, executes the mutation atomically, consumes the grant, records the committed result in `IdempotencyExecutionLog`, and returns `status: "executed"`.

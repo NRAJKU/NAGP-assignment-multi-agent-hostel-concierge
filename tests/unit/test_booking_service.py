@@ -106,6 +106,7 @@ async def test_r2_simulated_checkout_executes_once_and_replays_idempotently(book
         proposal_details={},
         payload_hash=compute_payload_hash(args),
         state=PendingActionState.APPROVED,
+        grant_id="grant_r2",
         created_at=now,
         expires_at=now + timedelta(minutes=15),
     )
@@ -119,6 +120,7 @@ async def test_r2_simulated_checkout_executes_once_and_replays_idempotently(book
         action="check_out",
         requested_time="07:00",
         target_date=date(2026, 12, 8),
+        grant_id="grant_r2",
         now=now,
     )
     assert replay is False
@@ -138,6 +140,7 @@ async def test_r2_simulated_checkout_executes_once_and_replays_idempotently(book
         action="check_out",
         requested_time="07:00",
         target_date=date(2026, 12, 8),
+        grant_id="grant_r2",
         now=now,
     )
     assert replay2 is True

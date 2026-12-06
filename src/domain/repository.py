@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 import contextlib
 from datetime import UTC, date, datetime
+import hmac
 import json
 from pathlib import Path
 from typing import Any
@@ -195,12 +196,42 @@ class SQLiteConciergeRepository:
                 guest_id TEXT NOT NULL,
                 room_number TEXT NOT NULL,
                 payload_hash TEXT NOT NULL,
+                grant_id TEXT,
                 status TEXT NOT NULL,
                 result_json TEXT NOT NULL,
                 committed_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS mcp_nonce_replay (
+                host_id TEXT NOT NULL,
+                nonce TEXT NOT NULL,
+                registered_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                PRIMARY KEY (host_id, nonce)
+            );
+            CREATE INDEX IF NOT EXISTS idx_mcp_nonce_expires ON mcp_nonce_replay(expires_at);
             """
         )
+        await self._migrate_schema()
+
+    async def _migrate_schema(self) -> None:
+        """Applies additive, idempotent SQLite migrations for existing databases."""
+        async with self._transaction() as conn:
+            cur = await conn.execute("PRAGMA table_info(idempotency_execution_log);")
+            cols = {row["name"] for row in await cur.fetchall()}
+            if "grant_id" not in cols:
+                await conn.execute("ALTER TABLE idempotency_execution_log ADD COLUMN grant_id TEXT;")
+            await conn.execute(
+                """
+                UPDATE idempotency_execution_log
+                SET grant_id = (
+                    SELECT pa.grant_id
+                    FROM pending_actions AS pa
+                    WHERE pa.action_id = idempotency_execution_log.action_id
+                )
+                WHERE grant_id IS NULL;
+                """
+            )
 
     def _load_kitchen_hours_from_json(self) -> KitchenHoursConfig:
         hours_path = self._data_dir / "kitchen_hours.json"
@@ -499,6 +530,7 @@ class SQLiteConciergeRepository:
         room_number: str,
         payload_hash: str,
         now: datetime,
+        grant_id: str | None = None,
     ) -> tuple[PendingActionRecord, dict[str, Any] | None]:
         """Checks IdempotencyExecutionLog and PendingAction eligibility inside active transaction."""
         cur_idem = await conn.execute(
@@ -515,6 +547,26 @@ class SQLiteConciergeRepository:
                 or idem_row["payload_hash"] != payload_hash
             ):
                 raise DomainError("IDEMPOTENCY_CONFLICT", "Idempotency key does not match pending action.")
+
+            cur_pa = await conn.execute("SELECT * FROM pending_actions WHERE action_id = ?;", (action_id,))
+            pa_row = await cur_pa.fetchone()
+            if pa_row is None:
+                raise DomainError("PENDING_ACTION_NOT_FOUND", f"Pending action {action_id} not found.")
+            pa_record = self._row_to_pending_action(pa_row)
+
+            stored_pa_grant = pa_record.grant_id
+            stored_idem_grant = idem_row["grant_id"]
+            if (
+                not stored_pa_grant
+                or not grant_id
+                or not hmac.compare_digest(stored_pa_grant, grant_id)
+                or (stored_idem_grant is not None and not hmac.compare_digest(stored_idem_grant, grant_id))
+            ):
+                raise DomainError(
+                    "APPROVAL_GRANT_INVALID",
+                    "Approval grant does not match original committed execution.",
+                )
+
             stored_result = json.loads(idem_row["result_json"])
             # Ensure pending_actions reflects COMPLETED if an earlier crash happened outside or during finalization.
             await conn.execute(
@@ -530,10 +582,10 @@ class SQLiteConciergeRepository:
                     PendingActionState.COMPLETED.value,
                 ),
             )
-            cur_pa = await conn.execute("SELECT * FROM pending_actions WHERE action_id = ?;", (action_id,))
-            pa_row = await cur_pa.fetchone()
-            assert pa_row is not None
-            return self._row_to_pending_action(pa_row), stored_result
+            cur_pa2 = await conn.execute("SELECT * FROM pending_actions WHERE action_id = ?;", (action_id,))
+            pa_row2 = await cur_pa2.fetchone()
+            assert pa_row2 is not None
+            return self._row_to_pending_action(pa_row2), stored_result
 
         cur_pa = await conn.execute("SELECT * FROM pending_actions WHERE action_id = ?;", (action_id,))
         pa_row = await cur_pa.fetchone()
@@ -563,6 +615,18 @@ class SQLiteConciergeRepository:
                 (PendingActionState.EXPIRED.value, now.isoformat(), action_id),
             )
             raise DomainError("ACTION_EXPIRED", f"Pending action {action_id} expired before execution.")
+        if record.state not in (PendingActionState.APPROVED, PendingActionState.EXECUTING):
+            raise DomainError(
+                "ACTION_NOT_EXECUTABLE",
+                f"Action {action_id} is in state {record.state.value} and is not approved for execution.",
+            )
+        if (
+            not record.grant_id
+            or not grant_id
+            or not hmac.compare_digest(record.grant_id, grant_id)
+            or record.grant_consumed
+        ):
+            raise DomainError("APPROVAL_GRANT_INVALID", "Approval grant does not match pending action.")
 
         return record, None
 
@@ -577,6 +641,7 @@ class SQLiteConciergeRepository:
         requested_time: str | None,
         target_date: date | None,
         payload_hash: str,
+        grant_id: str | None = None,
         now: datetime | None = None,
         inject_failure_before_commit: bool = False,
     ) -> tuple[BookingExecutionResult, bool]:
@@ -593,6 +658,7 @@ class SQLiteConciergeRepository:
                     room_number=room_number,
                     payload_hash=payload_hash,
                     now=exec_time,
+                    grant_id=grant_id,
                 )
                 if replay_dict is not None:
                     return BookingExecutionResult.model_validate(replay_dict), True
@@ -657,8 +723,8 @@ class SQLiteConciergeRepository:
                     """
                     INSERT INTO idempotency_execution_log (
                         idempotency_key, action_id, tool_name, guest_id, room_number,
-                        payload_hash, status, result_json, committed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        payload_hash, grant_id, status, result_json, committed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         idempotency_key,
@@ -667,6 +733,7 @@ class SQLiteConciergeRepository:
                         guest_id,
                         room_number,
                         payload_hash,
+                        record.grant_id,
                         "executed",
                         result_json,
                         exec_time.isoformat(),
@@ -707,6 +774,7 @@ class SQLiteConciergeRepository:
         resolved_lines: list[ResolvedOrderLine],
         special_instructions: str | None,
         payload_hash: str,
+        grant_id: str | None = None,
         now: datetime | None = None,
         inject_failure_before_commit: bool = False,
     ) -> tuple[OrderExecutionResult, bool]:
@@ -723,6 +791,7 @@ class SQLiteConciergeRepository:
                     room_number=room_number,
                     payload_hash=payload_hash,
                     now=exec_time,
+                    grant_id=grant_id,
                 )
                 if replay_dict is not None:
                     return OrderExecutionResult.model_validate(replay_dict), True
@@ -834,8 +903,8 @@ class SQLiteConciergeRepository:
                     """
                     INSERT INTO idempotency_execution_log (
                         idempotency_key, action_id, tool_name, guest_id, room_number,
-                        payload_hash, status, result_json, committed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        payload_hash, grant_id, status, result_json, committed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         idempotency_key,
@@ -844,6 +913,7 @@ class SQLiteConciergeRepository:
                         guest_id,
                         room_number,
                         payload_hash,
+                        record.grant_id,
                         "executed",
                         result_json,
                         exec_time.isoformat(),
@@ -930,6 +1000,37 @@ class SQLiteConciergeRepository:
         conn = self._require_conn()
         async with self._lock:
             cur = await conn.execute("SELECT COUNT(*) FROM kitchen_orders WHERE guest_id = ?;", (guest_id,))
+            return int((await cur.fetchone())[0])
+
+    async def check_and_register_mcp_nonce(
+        self,
+        *,
+        host_id: str,
+        nonce: str,
+        now_epoch: float,
+        expires_at: float,
+    ) -> bool:
+        """Atomically evicts expired nonces and registers (host_id, nonce) in SQLite."""
+        async with self._transaction() as conn:
+            await conn.execute("DELETE FROM mcp_nonce_replay WHERE expires_at <= ?;", (now_epoch,))
+            cur = await conn.execute(
+                """
+                INSERT OR IGNORE INTO mcp_nonce_replay (host_id, nonce, registered_at, expires_at)
+                VALUES (?, ?, ?, ?);
+                """,
+                (host_id, nonce, now_epoch, expires_at),
+            )
+            return cur.rowcount == 1
+
+    async def cleanup_expired_mcp_nonces(self, *, now_epoch: float) -> int:
+        async with self._transaction() as conn:
+            cur = await conn.execute("DELETE FROM mcp_nonce_replay WHERE expires_at <= ?;", (now_epoch,))
+            return int(cur.rowcount)
+
+    async def count_mcp_nonces(self) -> int:
+        conn = self._require_conn()
+        async with self._lock:
+            cur = await conn.execute("SELECT COUNT(*) FROM mcp_nonce_replay;")
             return int((await cur.fetchone())[0])
 
 

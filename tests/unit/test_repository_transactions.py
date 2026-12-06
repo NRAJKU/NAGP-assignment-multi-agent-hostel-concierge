@@ -8,7 +8,9 @@ import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import aiosqlite
 import pytest
+import aiosqlite
 import pytest_asyncio
 
 from src.domain.models import (
@@ -45,6 +47,7 @@ def _make_pending_action(
     tool_name: str,
     tool_arguments: dict,
     state: PendingActionState = PendingActionState.PENDING_APPROVAL,
+    grant_id: str | None = None,
     expires_delta: timedelta = timedelta(minutes=15),
     now: datetime | None = None,
 ) -> PendingActionRecord:
@@ -64,6 +67,7 @@ def _make_pending_action(
         payload_hash=compute_payload_hash(tool_arguments),
         budget_snapshot={"orchestrator_model_calls": 1},
         state=state,
+        grant_id=grant_id,
         created_at=ts,
         expires_at=ts + expires_delta,
     )
@@ -182,6 +186,7 @@ async def test_mid_transaction_crash_rolls_back_atomically(repo: SQLiteConcierge
         tool_name="place_kitchen_order",
         tool_arguments=k_args,
         state=PendingActionState.APPROVED,
+        grant_id="grant_crash",
         now=now,
     )
     await repo.create_pending_action(pa)
@@ -194,6 +199,7 @@ async def test_mid_transaction_crash_rolls_back_atomically(repo: SQLiteConcierge
             guest_id="G003",
             room_number="305",
             items=[OrderLineInput(item_id_or_name="Veg Sandwich", quantity=2)],
+            grant_id="grant_crash",
             now=now,
             inject_failure_before_commit=True,
         )
@@ -221,6 +227,7 @@ async def test_idempotent_retry_and_concurrent_execution_execute_once(repo: SQLi
         tool_name="place_kitchen_order",
         tool_arguments=k_args,
         state=PendingActionState.APPROVED,
+        grant_id="grant_conc",
         now=now,
     )
     await repo.create_pending_action(pa)
@@ -233,6 +240,7 @@ async def test_idempotent_retry_and_concurrent_execution_execute_once(repo: SQLi
             guest_id="G003",
             room_number="305",
             items=[OrderLineInput(item_id_or_name="Coffee", quantity=3)],
+            grant_id="grant_conc",
             now=now,
         ),
         kitchen_svc.execute_kitchen_order(
@@ -241,6 +249,7 @@ async def test_idempotent_retry_and_concurrent_execution_execute_once(repo: SQLi
             guest_id="G003",
             room_number="305",
             items=[OrderLineInput(item_id_or_name="Coffee", quantity=3)],
+            grant_id="grant_conc",
             now=now,
         ),
     )
@@ -293,8 +302,8 @@ async def test_pending_approvals_survive_repository_reinitialization_and_concurr
 
         # 3. Concurrent approval decisions: only ONE wins APPROVED; the second fails state transition.
         results = await asyncio.gather(
-            repo2.transition_pending_action("act_survive", to_state=PendingActionState.APPROVED, guest_id="G003", now=now),
-            repo2.transition_pending_action("act_survive", to_state=PendingActionState.APPROVED, guest_id="G003", now=now),
+            repo2.transition_pending_action("act_survive", to_state=PendingActionState.APPROVED, guest_id="G003", grant_id="grant_survive", now=now),
+            repo2.transition_pending_action("act_survive", to_state=PendingActionState.APPROVED, guest_id="G003", grant_id="grant_survive", now=now),
             return_exceptions=True,
         )
         successes = [r for r in results if isinstance(r, PendingActionRecord)]
@@ -310,6 +319,7 @@ async def test_pending_approvals_survive_repository_reinitialization_and_concurr
             guest_id="G003",
             room_number="305",
             items=[OrderLineInput(item_id_or_name="Coffee", quantity=2)],
+            grant_id="grant_survive",
             now=now,
         )
         assert replay is False
@@ -333,6 +343,7 @@ async def test_stale_executing_with_committed_idempotency_recovers_without_reexe
         tool_name="request_booking_action",
         tool_arguments=args,
         state=PendingActionState.EXECUTING,
+        grant_id="grant_stale_done",
         now=now,
     )
     await repo.create_pending_action(pa)
@@ -356,8 +367,8 @@ async def test_stale_executing_with_committed_idempotency_recovers_without_reexe
             """
             INSERT INTO idempotency_execution_log (
                 idempotency_key, action_id, tool_name, guest_id, room_number,
-                payload_hash, status, result_json, committed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                payload_hash, grant_id, status, result_json, committed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 "idem_stale_done",
@@ -366,6 +377,7 @@ async def test_stale_executing_with_committed_idempotency_recovers_without_reexe
                 "G003",
                 "305",
                 pa.payload_hash,
+                "grant_stale_done",
                 "executed",
                 json.dumps(committed_result),
                 now.isoformat(),
@@ -388,8 +400,361 @@ async def test_stale_executing_with_committed_idempotency_recovers_without_reexe
         action="check_out",
         requested_time="07:00",
         target_date=date(2026, 12, 8),
+        grant_id="grant_stale_done",
         now=now,
     )
     assert replay is True
     assert res.booking["booking_status"] == "checked-out"
     assert (await booking_svc.get_my_booking(guest_id="G003", room_number="305")).status == "checked-in"
+
+
+@pytest.mark.asyncio
+async def test_preflight_blocks_unapproved_wrong_grant_rejected_expired_and_mismatched_payload(
+    repo: SQLiteConciergeRepository,
+) -> None:
+    """Enforces state, grant_id, expiry, payload binding, and concurrency in _preflight_idempotency_and_action."""
+    booking_svc = BookingService(repo)
+    now = datetime(2026, 12, 7, 9, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    args = {"action": "check_out", "requested_time": "13:00", "target_date": None, "notes": None}
+
+    # 1. PENDING_APPROVAL action (not yet approved) must be blocked even if grant_id matches stored field.
+    await repo.create_pending_action(
+        _make_pending_action(
+            action_id="act_unapproved",
+            idempotency_key="idem_unapproved",
+            guest_id="G003",
+            room_number="305",
+            tool_name="request_booking_action",
+            tool_arguments=args,
+            state=PendingActionState.PENDING_APPROVAL,
+            grant_id="grant_premature",
+            now=now,
+        )
+    )
+    with pytest.raises(DomainError) as exc_unapp:
+        await booking_svc.execute_booking_action(
+            action_id="act_unapproved",
+            idempotency_key="idem_unapproved",
+            guest_id="G003",
+            room_number="305",
+            action="check_out",
+            requested_time="13:00",
+            grant_id="grant_premature",
+            now=now,
+        )
+    assert exc_unapp.value.error_code == "ACTION_NOT_EXECUTABLE"
+
+    # 2. APPROVED action with wrong or missing grant_id must fail with APPROVAL_GRANT_INVALID.
+    await repo.create_pending_action(
+        _make_pending_action(
+            action_id="act_grant_check",
+            idempotency_key="idem_grant_check",
+            guest_id="G003",
+            room_number="305",
+            tool_name="request_booking_action",
+            tool_arguments=args,
+            state=PendingActionState.APPROVED,
+            grant_id="grant_expected",
+            now=now,
+        )
+    )
+    for supplied in (None, "grant_wrong"):
+        with pytest.raises(DomainError) as exc_wrong_grant:
+            await booking_svc.execute_booking_action(
+                action_id="act_grant_check",
+                idempotency_key="idem_grant_check",
+                guest_id="G003",
+                room_number="305",
+                action="check_out",
+                requested_time="13:00",
+                grant_id=supplied,
+                now=now,
+            )
+        assert exc_wrong_grant.value.error_code == "APPROVAL_GRANT_INVALID"
+
+    # 3. Mismatched payload on APPROVED action must fail with APPROVAL_GRANT_INVALID.
+    with pytest.raises(DomainError) as exc_payload:
+        await booking_svc.execute_booking_action(
+            action_id="act_grant_check",
+            idempotency_key="idem_grant_check",
+            guest_id="G003",
+            room_number="305",
+            action="check_out",
+            requested_time="15:00",
+            grant_id="grant_expected",
+            now=now,
+        )
+    assert exc_payload.value.error_code == "APPROVAL_GRANT_INVALID"
+
+    # Booking remains unmutated after all rejected attempts.
+    assert (await booking_svc.get_my_booking(guest_id="G003", room_number="305")).status == "checked-in"
+
+    # 4. Concurrent valid execution attempts execute once and replay idempotently.
+    (r1, rep1), (r2, rep2) = await asyncio.gather(
+        booking_svc.execute_booking_action(
+            action_id="act_grant_check",
+            idempotency_key="idem_grant_check",
+            guest_id="G003",
+            room_number="305",
+            action="check_out",
+            requested_time="13:00",
+            grant_id="grant_expected",
+            now=now,
+        ),
+        booking_svc.execute_booking_action(
+            action_id="act_grant_check",
+            idempotency_key="idem_grant_check",
+            guest_id="G003",
+            room_number="305",
+            action="check_out",
+            requested_time="13:00",
+            grant_id="grant_expected",
+            now=now,
+        ),
+    )
+    assert sorted([rep1, rep2]) == [False, True]
+    assert r1.booking["booking_status"] == "checked-out"
+    assert r2.booking["booking_status"] == "checked-out"
+
+
+@pytest.mark.asyncio
+async def test_cached_idempotency_grant_binding_and_restart_and_migration(tmp_path: Path) -> None:
+    """Enforces original grant_id on cached replays across restarts and migrates legacy DBs."""
+    db_path = tmp_path / "cached_grant.db"
+    now = datetime(2026, 12, 7, 8, 30, tzinfo=ZoneInfo("Asia/Kolkata"))
+    items_input = [OrderLineInput(item_id_or_name="Coffee", quantity=2)]
+    k_args = {"items": [{"item_id_or_name": "Coffee", "quantity": 2}], "special_instructions": None}
+
+    repo1 = SQLiteConciergeRepository(db_path=db_path, data_dir=DATA_DIR)
+    await repo1.initialize()
+    try:
+        svc1 = KitchenService(repo1)
+        await repo1.create_pending_action(
+            _make_pending_action(
+                action_id="act_cache",
+                idempotency_key="idem_cache",
+                guest_id="G003",
+                room_number="305",
+                tool_name="place_kitchen_order",
+                tool_arguments=k_args,
+                state=PendingActionState.APPROVED,
+                grant_id="grant_orig",
+                now=now,
+            )
+        )
+
+        res1, replay1 = await svc1.execute_kitchen_order(
+            action_id="act_cache",
+            idempotency_key="idem_cache",
+            guest_id="G003",
+            room_number="305",
+            items=items_input,
+            grant_id="grant_orig",
+            now=now,
+        )
+        assert replay1 is False
+
+        # Verify grant_id persisted directly in idempotency_execution_log.
+        cur = await repo1._require_conn().execute(
+            "SELECT grant_id FROM idempotency_execution_log WHERE idempotency_key = ?;",
+            ("idem_cache",),
+        )
+        assert (await cur.fetchone())[0] == "grant_orig"
+
+        # 1. Same grant + same operation = cached replay.
+        res_same, replay_same = await svc1.execute_kitchen_order(
+            action_id="act_cache",
+            idempotency_key="idem_cache",
+            guest_id="G003",
+            room_number="305",
+            items=items_input,
+            grant_id="grant_orig",
+            now=now,
+        )
+        assert replay_same is True and res_same.order_id == res1.order_id
+
+        # 2. Different grant + same operation = rejected (APPROVAL_GRANT_INVALID).
+        with pytest.raises(DomainError) as exc_diff_grant:
+            await svc1.execute_kitchen_order(
+                action_id="act_cache",
+                idempotency_key="idem_cache",
+                guest_id="G003",
+                room_number="305",
+                items=items_input,
+                grant_id="grant_different",
+                now=now,
+            )
+        assert exc_diff_grant.value.error_code == "APPROVAL_GRANT_INVALID"
+
+        # 3. Missing grant + same operation = rejected (APPROVAL_GRANT_INVALID).
+        with pytest.raises(DomainError) as exc_missing_grant:
+            await svc1.execute_kitchen_order(
+                action_id="act_cache",
+                idempotency_key="idem_cache",
+                guest_id="G003",
+                room_number="305",
+                items=items_input,
+                grant_id=None,
+                now=now,
+            )
+        assert exc_missing_grant.value.error_code == "APPROVAL_GRANT_INVALID"
+
+        # 4. Different payload + same grant/key = rejected (IDEMPOTENCY_CONFLICT).
+        with pytest.raises(DomainError) as exc_diff_payload:
+            await svc1.execute_kitchen_order(
+                action_id="act_cache",
+                idempotency_key="idem_cache",
+                guest_id="G003",
+                room_number="305",
+                items=[OrderLineInput(item_id_or_name="Coffee", quantity=4)],
+                grant_id="grant_orig",
+                now=now,
+            )
+        assert exc_diff_payload.value.error_code == "IDEMPOTENCY_CONFLICT"
+
+        # 5. Different action_id + same grant/key = rejected (IDEMPOTENCY_CONFLICT).
+        with pytest.raises(DomainError) as exc_diff_action:
+            await svc1.execute_kitchen_order(
+                action_id="act_other",
+                idempotency_key="idem_cache",
+                guest_id="G003",
+                room_number="305",
+                items=items_input,
+                grant_id="grant_orig",
+                now=now,
+            )
+        assert exc_diff_action.value.error_code == "IDEMPOTENCY_CONFLICT"
+    finally:
+        await repo1.close()
+
+    # 6. Restart repository: grant binding persists cleanly.
+    repo2 = SQLiteConciergeRepository(db_path=db_path, data_dir=DATA_DIR)
+    await repo2.initialize()
+    try:
+        svc2 = KitchenService(repo2)
+        res_restarted, replay_restarted = await svc2.execute_kitchen_order(
+            action_id="act_cache",
+            idempotency_key="idem_cache",
+            guest_id="G003",
+            room_number="305",
+            items=items_input,
+            grant_id="grant_orig",
+            now=now,
+        )
+        assert replay_restarted is True and res_restarted.order_id == res1.order_id
+
+        with pytest.raises(DomainError) as exc_post_restart:
+            await svc2.execute_kitchen_order(
+                action_id="act_cache",
+                idempotency_key="idem_cache",
+                guest_id="G003",
+                room_number="305",
+                items=items_input,
+                grant_id="grant_wrong_after_restart",
+                now=now,
+            )
+        assert exc_post_restart.value.error_code == "APPROVAL_GRANT_INVALID"
+        assert await repo2.count_orders_for_guest("G003") == 1
+        coffee = next(it for it in await repo2.list_menu_items() if it.name == "Coffee")
+        assert coffee.stock == 13
+    finally:
+        await repo2.close()
+
+    # 7. Migration test on legacy pre-grant_id idempotency_execution_log schema.
+    legacy_db = tmp_path / "legacy.db"
+    payload_hash = compute_payload_hash({"action": "check_out", "requested_time": "12:00", "target_date": None, "notes": None})
+    legacy_result = {
+        "applied_action": "check_out",
+        "requested_time": "12:00",
+        "target_date": None,
+        "booking": {
+            "guest_id": "G003",
+            "guest_name": "Rohan Kapoor",
+            "room": "305",
+            "check_in_date": "2026-12-05",
+            "check_out_date": "2026-12-08",
+            "booking_status": "checked-out",
+        },
+    }
+    async with aiosqlite.connect(str(legacy_db)) as raw:
+        await raw.executescript(
+            """
+            CREATE TABLE bookings (
+                guest_id TEXT PRIMARY KEY, name TEXT NOT NULL, room TEXT NOT NULL,
+                check_in_date TEXT NOT NULL, check_out_date TEXT NOT NULL, status TEXT NOT NULL,
+                requested_checkout_time TEXT, requested_checkout_date TEXT, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE menu_items (
+                item_id TEXT PRIMARY KEY, name TEXT NOT NULL, price REAL NOT NULL,
+                allergens_json TEXT NOT NULL, stock INTEGER NOT NULL, meal_categories_json TEXT NOT NULL
+            );
+            CREATE TABLE kitchen_orders (
+                order_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, guest_id TEXT NOT NULL,
+                room TEXT NOT NULL, items_json TEXT NOT NULL, total_price REAL NOT NULL,
+                special_instructions TEXT, placed_at TEXT NOT NULL
+            );
+            CREATE TABLE pending_actions (
+                action_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
+                request_id TEXT NOT NULL, invocation_id TEXT, guest_id TEXT NOT NULL, room_number TEXT NOT NULL,
+                owning_specialist TEXT NOT NULL, tool_name TEXT NOT NULL, tool_arguments_json TEXT NOT NULL,
+                proposal_summary TEXT NOT NULL, proposal_details_json TEXT NOT NULL, payload_hash TEXT NOT NULL,
+                budget_snapshot_json TEXT NOT NULL, execution_attempts INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL,
+                created_at TEXT NOT NULL, expires_at TEXT NOT NULL, decided_at TEXT, decision_by_guest_id TEXT,
+                grant_id TEXT, grant_consumed INTEGER NOT NULL DEFAULT 0, execution_result_json TEXT
+            );
+            CREATE TABLE idempotency_execution_log (
+                idempotency_key TEXT PRIMARY KEY, action_id TEXT NOT NULL, tool_name TEXT NOT NULL,
+                guest_id TEXT NOT NULL, room_number TEXT NOT NULL, payload_hash TEXT NOT NULL,
+                status TEXT NOT NULL, result_json TEXT NOT NULL, committed_at TEXT NOT NULL
+            );
+            """
+        )
+        await raw.execute(
+            """
+            INSERT INTO pending_actions VALUES (
+                'act_leg', 'idem_leg', 's1', 'r1', NULL, 'G003', '305', 'booking_specialist',
+                'request_booking_action', '{}', 'Legacy', '{}', ?, '{}', 1, 'COMPLETED',
+                ?, ?, ?, 'G003', 'grant_leg', 1, ?
+            );
+            """,
+            (payload_hash, now.isoformat(), (now + timedelta(minutes=10)).isoformat(), now.isoformat(), json.dumps(legacy_result)),
+        )
+        await raw.execute(
+            """
+            INSERT INTO idempotency_execution_log VALUES (
+                'idem_leg', 'act_leg', 'request_booking_action', 'G003', '305', ?, 'executed', ?, ?
+            );
+            """,
+            (payload_hash, json.dumps(legacy_result), now.isoformat()),
+        )
+        await raw.commit()
+
+    migrated = SQLiteConciergeRepository(db_path=legacy_db, data_dir=DATA_DIR)
+    await migrated.initialize(seed_if_empty=False)
+    try:
+        b_svc = BookingService(migrated)
+        rep_ok, is_rep = await b_svc.execute_booking_action(
+            action_id="act_leg",
+            idempotency_key="idem_leg",
+            guest_id="G003",
+            room_number="305",
+            action="check_out",
+            requested_time="12:00",
+            grant_id="grant_leg",
+            now=now,
+        )
+        assert is_rep is True and rep_ok.booking["booking_status"] == "checked-out"
+        with pytest.raises(DomainError) as exc_leg_wrong:
+            await b_svc.execute_booking_action(
+                action_id="act_leg",
+                idempotency_key="idem_leg",
+                guest_id="G003",
+                room_number="305",
+                action="check_out",
+                requested_time="12:00",
+                grant_id="grant_other",
+                now=now,
+            )
+        assert exc_leg_wrong.value.error_code == "APPROVAL_GRANT_INVALID"
+    finally:
+        await migrated.close()

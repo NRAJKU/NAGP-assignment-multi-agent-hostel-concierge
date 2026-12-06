@@ -1,23 +1,112 @@
-# Python & virtual environment
-.venv/
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.pytest_cache/
-
 # Secrets & environment
 .env
 .env.*
 !.env.example
 
 # Runtime state, SQLite databases & logs
-runtime/
-logs/
-*.db
-*.db-wal
-*.db-shm
 *.jsonl
 
 # Local archives
 *.zip
+
+
+# ==========================================
+# Python virtual environments
+# ==========================================
+.venv/
+venv/
+env/
+ENV/
+
+# ==========================================
+# Python generated files
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# ==========================================
+# Testing and coverage artifacts
+# ==========================================
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+test-results/
+junit.xml
+
+# ==========================================
+# Environment variables and secrets
+# ==========================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+credentials/
+
+# ==========================================
+# Runtime data and databases
+# ==========================================
+runtime/
+logs/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.wal
+*.shm
+
+# ==========================================
+# IDE and editor files
+# ==========================================
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*~
+
+# ==========================================
+# Operating system files
+# ==========================================
+.DS_Store
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# ==========================================
+# Temporary and diagnostic files
+# ==========================================
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.dump
+
+# ==========================================
+# Generated AI artifacts
+# ==========================================
+scratch/
+generated/
+artifacts/
+*.prof
+*.trace
+
+# ==========================================
+# Assignment source material
+# Not part of final project deliverables
+# ==========================================
+Assignment-*.pdf

@@ -210,6 +210,7 @@ class KitchenService:
         room_number: str,
         items: list[OrderLineInput],
         special_instructions: str | None = None,
+        grant_id: str | None = None,
         now: datetime | None = None,
         inject_failure_before_commit: bool = False,
     ) -> tuple[OrderExecutionResult, bool]:
@@ -249,6 +250,7 @@ class KitchenService:
             resolved_lines=resolved_lines,
             special_instructions=special_instructions,
             payload_hash=payload_hash,
+            grant_id=grant_id,
             now=eval_dt,
             inject_failure_before_commit=inject_failure_before_commit,
         )

@@ -195,6 +195,7 @@ async def test_r3_kitchen_order_execution_and_post_validate_stock_depletion(kitc
             proposal_details={},
             payload_hash=compute_payload_hash(args1),
             state=PendingActionState.APPROVED,
+            grant_id="grant_k1",
             created_at=open_now,
             expires_at=open_now + timedelta(minutes=15),
         )
@@ -214,6 +215,7 @@ async def test_r3_kitchen_order_execution_and_post_validate_stock_depletion(kitc
             proposal_details={},
             payload_hash=compute_payload_hash(args2),
             state=PendingActionState.APPROVED,
+            grant_id="grant_k2",
             created_at=open_now,
             expires_at=open_now + timedelta(minutes=15),
         )
@@ -228,6 +230,7 @@ async def test_r3_kitchen_order_execution_and_post_validate_stock_depletion(kitc
             OrderLineInput(item_id_or_name="Veg Sandwich", quantity=6),
             OrderLineInput(item_id_or_name="Coffee", quantity=1),
         ],
+        grant_id="grant_k1",
         now=open_now,
     )
     assert replay1 is False
@@ -241,6 +244,7 @@ async def test_r3_kitchen_order_execution_and_post_validate_stock_depletion(kitc
             guest_id="G003",
             room_number="305",
             items=[OrderLineInput(item_id_or_name="Veg Sandwich", quantity=5)],
+            grant_id="grant_k2",
             now=open_now,
         )
     assert exc_dep.value.error_code == "INSUFFICIENT_STOCK"

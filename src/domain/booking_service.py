@@ -88,6 +88,7 @@ class BookingService:
         requested_time: str | None = None,
         target_date: date | None = None,
         notes: str | None = None,
+        grant_id: str | None = None,
         now: datetime | None = None,
         inject_failure_before_commit: bool = False,
     ) -> tuple[BookingExecutionResult, bool]:
@@ -107,6 +108,7 @@ class BookingService:
             requested_time=requested_time,
             target_date=target_date,
             payload_hash=payload_hash,
+            grant_id=grant_id,
             now=now,
             inject_failure_before_commit=inject_failure_before_commit,
         )

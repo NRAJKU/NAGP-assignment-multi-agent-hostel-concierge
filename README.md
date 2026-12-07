@@ -7,15 +7,58 @@ Conversational multi-agent concierge built for the **NAGP Agentic-AI Assignment 
 ## 1. Architecture Overview
 
 ```mermaid
-flowchart LR
-    Guest["Authenticated Guest\n(Default: G003 / Room 305)"] -->|"HTTP POST /api/v1/sessions\n/api/v1/chat\n/api/v1/approvals/{action_id}"| Host["Trusted FastAPI Host\n(src/app/api.py + ApprovalManager + Guards + Budgets)"]
-    Host -->|"Session History +\nRequestState ContextVar"| Orch["OrchestratorAgent (ADK LlmAgent)\nOnly AgentTool wrappers; 0 MCP tools"]
-    Orch -->|"AgentTool:\nself-contained instruction"| Book["BookingSpecialist (ADK LlmAgent)\nStateless per invocation"]
-    Orch -->|"AgentTool:\nself-contained instruction"| Kit["KitchenSpecialist (ADK LlmAgent)\nStateless per invocation"]
-    Book -->|"ADK McpToolset\n(tool_filter: booking tools)"| MCP["Streamable HTTP MCP Server\nsrc/mcp_server/server.py"]
-    Kit -->|"ADK McpToolset\n(tool_filter: kitchen tools)"| MCP
-    Host -.->|"Approved execute grant\n(HMAC + ApprovalGrantPayload)"| MCP
-    MCP -->|"SQLite BEGIN IMMEDIATE"| DB[("runtime/concierge.db\nSeeded from data/*.json")]
+flowchart TB
+    G["Guest / Client"]
+
+    subgraph HOST["FastAPI Host — Trusted Execution Boundary"]
+        API["REST API"]
+        CTX["Trusted Identity Context"]
+        GUARD["Security Guards"]
+        APPROVAL["Approval Manager"]
+        BUDGET["Execution Budget"]
+        SESSION["Session History"]
+
+        API --> CTX
+        CTX --> GUARD
+        API --> SESSION
+        API --> APPROVAL
+        GUARD --> BUDGET
+    end
+
+    ORCH["Orchestrator Agent<br/>Only Guest-Facing Agent"]
+
+    subgraph SPECIALISTS["ADK AgentTool Specialists"]
+        BOOK["Booking Specialist<br/>Booking tools only"]
+        KITCHEN["Kitchen Specialist<br/>Kitchen tools only"]
+    end
+
+    MCP["MCP Streamable HTTP Server<br/>4 Business Tools<br/>HMAC Authentication · Replay Protection"]
+
+    DB[("SQLite Database<br/>Bookings · Menu · Orders<br/>Pending Actions · Execution Log")]
+
+    G --> API
+    GUARD --> ORCH
+    SESSION <--> ORCH
+
+    ORCH -->|"AgentTool"| BOOK
+    ORCH -->|"AgentTool"| KITCHEN
+
+    BOOK -->|"Booking allow-list"| MCP
+    KITCHEN -->|"Kitchen allow-list"| MCP
+
+    APPROVAL -.->|"Signed single-use execution grant"| MCP
+
+    MCP <--> DB
+
+    classDef host fill:#dbeafe,stroke:#2563eb,color:#1e3a8a
+    classDef agent fill:#ede9fe,stroke:#7c3aed,color:#4c1d95
+    classDef security fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef storage fill:#f1f5f9,stroke:#64748b,color:#334155
+
+    class API,CTX,GUARD,APPROVAL,BUDGET,SESSION host
+    class ORCH,BOOK,KITCHEN agent
+    class MCP security
+    class DB storage
 ```
 
 ### Three-Agent Design & Isolation

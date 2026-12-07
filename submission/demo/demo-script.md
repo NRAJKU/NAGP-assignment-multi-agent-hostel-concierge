@@ -1,126 +1,93 @@
-# Demo Script — Sunrise Hostel Concierge
-**Target duration: 3 minutes 40 seconds**
+# Sunrise Hostel Concierge — Demo Script
 
-**Output:** `submission/demo/sunrise-hostel-concierge-demo.mp4`
+**Duration:** 3 minutes 40 seconds
 
----
+## 1. Introduction and Architecture (0:00–0:30)
 
-## Segment 1 — Introduction & Architecture (0:00–0:30)
+**Show:**
+- Architecture diagram.
+- Application running.
+- `/ready` response showing `status: ready`, `db_ok: true`.
+- Swagger UI briefly.
 
-**Visual**
-- Show the project architecture.
-- Show the application startup.
-- Show `/ready` returning `status: ready` and `db_ok: true`.
-- Briefly show Swagger UI.
-
-**Narration**
+**Narration:**
 
 "Sunrise Hostel Concierge is a multi-agent AI application built using Google ADK, MCP Streamable HTTP, and FastAPI.
 
-The Orchestrator is the only guest-facing agent and maintains conversation history. It delegates booking and kitchen operations to two specialized agents.
+The Orchestrator is the only guest-facing agent. It delegates booking and kitchen operations to two specialized agents.
 
-Each specialist has its own MCP tool allow-list and authenticated access to business operations. Guest identity is resolved from trusted server-side context, not from user prompts or model-generated arguments."
+Each specialist has restricted MCP tool access, while guest identity and approval controls are enforced by the application."
 
----
+## 2. R3 — Kitchen Order and Human Approval (0:30–1:40)
 
-## Segment 2 — R3: Kitchen Order with Human Approval (0:30–1:40)
-
-**Visual**
-- Create a fresh session for G003, Room 305.
-- Submit the kitchen order request.
-- Show the approval proposal.
-- Show the database stock before and after approval.
-
-**Request**
+**Request:**
 
 "Order a veg sandwich and a coffee to my room."
 
-**Narration and actions**
+**Show:**
+1. Guest G003, Room 305.
+2. Order proposal: Veg Sandwich $6.50 + Coffee $3.00 = $9.50.
+3. `status: awaiting_approval`.
+4. Initial inventory: M001 = 8, M002 = 15.
+5. Send another chat message while approval is pending; show that execution remains paused.
+6. Approve the action.
+7. Show completed order, `execution_attempts: 1`, `grant_consumed: true`.
+8. Final inventory: M001 = 7, M002 = 14.
 
-1. Show the response with `status: awaiting_approval`.
-2. Highlight the order:
-   - One Veg Sandwich: $6.50.
-   - One Coffee: $3.00.
-   - Total: $9.50.
-   - Allergens: dairy and gluten.
-3. Show that stock remains unchanged during validation: M001 = 8 and M002 = 15.
-4. Send another chat message while approval is pending. Show that the conversation remains paused and no additional specialist or MCP calls occur.
-5. Approve the action using the approval endpoint.
-6. Show the completed order, order ID, `execution_attempts: 1`, and `grant_consumed: true`.
-7. Show the updated stock: M001 = 7 and M002 = 14.
+**Narration:**
 
-**Narration**
+"The application validates the order without changing inventory. It then pauses for explicit guest approval. Only after approval does it consume a single-use execution grant and place the order exactly once."
 
-"The system validates the order without mutating inventory. It then pauses for explicit guest approval. Only after approval is a single-use execution grant consumed and the order placed. This prevents unauthorized execution and duplicate order placement."
+## 3. R5 — Parallel Specialists (1:40–2:35)
 
----
-
-## Segment 3 — R5: Parallel Specialist Execution and Combined Response (1:40–2:35)
-
-**Visual**
-- Create a fresh session.
-- Submit the combined checkout and breakfast request.
-- Show audit events and the final API response.
-
-**Request**
+**Request:**
 
 "I need to check out tomorrow at 7 AM. Also, can you confirm whether breakfast will be ready for me before I leave?"
 
-**Narration and actions**
-
-1. Show both `SPECIALIST_DELEGATED` events.
-2. Show BookingSpecialist performing the booking lookup and creating the checkout proposal.
-3. Show KitchenSpecialist checking breakfast using:
-   - `check_time: 07:00`
-   - `meal_category: breakfast`
-4. Highlight the budget snapshot:
+**Show:**
+1. Both specialist delegation events.
+2. BookingSpecialist: `get_my_booking` and `request_booking_action`.
+3. KitchenSpecialist: `get_menu_and_status`.
+4. Breakfast query: `07:00`, `breakfast`.
+5. Combined guest-facing response.
+6. Budget snapshot showing:
    - `booking_specialist_calls: 1`
    - `kitchen_specialist_calls: 1`
    - `get_my_booking_calls: 1`
    - `get_menu_and_status_calls: 1`
-5. Show the combined guest-facing response confirming breakfast availability and presenting the checkout approval request.
-6. Highlight `status: awaiting_approval`.
+7. Checkout remains `awaiting_approval`.
 
-**Narration**
+**Narration:**
 
-"Both specialists execute independently in parallel. The Orchestrator collects their results and returns a unified response. The guest receives the breakfast information while the checkout remains pending approval. No checkout mutation occurs before approval."
+"The Orchestrator delegates both tasks to their respective specialists. The BookingSpecialist prepares the checkout proposal while the KitchenSpecialist checks breakfast availability. Both results are combined into one response. Checkout is not executed without approval."
 
----
+## 4. Execution Budget Enforcement (2:35–3:20)
 
-## Segment 4 — Execution Budget Enforcement (2:35–3:20)
+**Show:**
+- Run the verified budget-exhaustion pytest test.
+- Show `BUDGET_LIMIT_EXCEEDED`.
+- Highlight:
+  - `status: limit_reached`
+  - `error_code: BUDGET_EXCEEDED`
+  - `dimension: tool_calls`
+- Briefly show the budget enforcement implementation in `src/agents/callbacks.py`.
 
-**Visual**
-- Show the verified automated budget-exhaustion test.
-- Show the budget limit and resulting API response or test assertions.
-- Show the corresponding `BUDGET_LIMIT_EXCEEDED` audit event.
+**Narration:**
 
-**Narration and actions**
+"Execution limits are enforced through application code and ADK callbacks, not just model instructions. When the configured budget is exhausted, execution is stopped instead of allowing an uncontrolled tool-call loop."
 
-1. Explain that the BudgetTracker enforces limits through ADK callbacks.
-2. Show a request reaching its configured tool-call limit.
-3. Highlight:
-   - `status: limit_reached`
-   - `error_code: BUDGET_EXCEEDED`
-   - `dimension: tool_calls`
-   - The relevant budget snapshot.
-4. Briefly show that session history is repaired after an interrupted model turn.
+**Note:** This is a deterministic automated test, not a live guest request.
 
-**Narration**
+## 5. Closing (3:20–3:40)
 
-"Execution budgets are enforced in application code rather than relying on model instructions. When a request reaches its limit, the application terminates it cleanly instead of allowing an uncontrolled tool-call loop."
+**Show:**
+- Repository structure.
+- Final test summary: `71 passed, 0 failed, 0 skipped`.
 
----
+**Narration:**
 
-## Segment 5 — Closing Summary (3:20–3:40)
+"Sunrise Hostel Concierge demonstrates multi-agent orchestration, MCP integration, trusted identity, human approval, execution grants, and request-budget enforcement.
 
-**Visual**
-- Show the repository structure.
-- Show the final pytest summary.
-
-**Narration**
-
-"To summarize, Sunrise Hostel Concierge demonstrates multi-agent orchestration, MCP-based business operations, trusted guest identity, human approval, single-use execution grants, request budgets, duplicate-retry protection, and parallel specialist execution.
-
-All seven reference scenarios are covered end-to-end across deterministic automated tests and documented runs, and the full automated regression suite reports 71 passed, 0 failed, and 0 skipped tests.
+Live verification covers R1–R4 before the R5 fix and R5–R7 after the fix. Deterministic evidence covers all seven scenarios, with 71 passing automated tests.
 
 Thank you."

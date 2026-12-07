@@ -19,9 +19,9 @@ flowchart LR
 ```
 
 ### Three-Agent Design & Isolation
-- **`OrchestratorAgent` (`src/agents/orchestrator.py`)**: The only guest-facing agent and the only agent retaining session history (ADK `InMemorySessionService`, windowed by `CONCIERGE_MAX_HISTORY_TURNS`). Holds **strictly** two ADK `AgentTool`s (`booking_specialist`, `kitchen_specialist`), zero MCP business tools, and zero direct dataset access. Writes complete self-contained instructions on each delegation, asks clarifying questions when parameters are missing (`FR-003`), declines out-of-scope prompts without calling specialists (`R7`), and merges combined outputs (`R5`).
-- **`BookingSpecialist` (`src/agents/specialists.py`)**: Stateless child agent invoked via `AgentTool`. Discovers and invokes only `get_my_booking` (read) and `request_booking_action` (approval-gated) using `booking_specialist_secret`.
-- **`KitchenSpecialist` (`src/agents/specialists.py`)**: Stateless child agent invoked via `AgentTool`. Discovers and invokes only `get_menu_and_status` (read) and `place_kitchen_order` (approval-gated) using `kitchen_specialist_secret`.
+- **`OrchestratorAgent` (`src/agents/orchestrator.py`)**: The only guest-facing agent and the only agent retaining session history (ADK `InMemorySessionService`, windowed by `CONCIERGE_MAX_HISTORY_TURNS`). Holds **strictly** two ADK `AgentTool`s (`booking_specialist`, `kitchen_specialist`), zero MCP business tools, and zero direct dataset access. Writes complete self-contained instructions on each delegation (resolved against injected `Asia/Kolkata` local `today`/`tomorrow` dates), asks clarifying questions when parameters are missing (`FR-003`), declines out-of-scope prompts without calling specialists (`R7`), stops re-delegating on specialist validation errors/refusals, and merges combined outputs (`R5`).
+- **`BookingSpecialist` (`src/agents/specialists.py`)**: Stateless child agent invoked via `AgentTool`. Discovers and invokes only `get_my_booking` (read) and `request_booking_action` (approval-gated) using `booking_specialist_secret`. Uses shared `CONCIERGE_MODEL` (`gemini-3.5-flash-lite` default) and strict zero-padded `HH:MM` / `YYYY-MM-DD` schema guidance.
+- **`KitchenSpecialist` (`src/agents/specialists.py`)**: Stateless child agent invoked via `AgentTool`. Discovers and invokes only `get_menu_and_status` (read) and `place_kitchen_order` (approval-gated) using `kitchen_specialist_secret`. Shares `CONCIERGE_MODEL` and respects `KITCHEN_CLOSED` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK` refusals without retrying or substituting unrequested items.
 
 ### MCP Server & Business Tools (`src/mcp_server/server.py`)
 Served via the official Python `mcp` SDK (`MCPServer` / Streamable HTTP at `CONCIERGE_MCP_URL`, default `http://127.0.0.1:8001/mcp`). Exposes **exactly four tools** with `ConfigDict(extra="forbid")` schemas excluding `guest_id` and `room_number`:
@@ -40,13 +40,15 @@ Served via the official Python `mcp` SDK (`MCPServer` / Streamable HTTP at `CONC
 - **Cryptographic Host-to-MCP Auth & Replay Defense (`src/mcp_server/security.py`)**: Each specialist MCP client signs requests with its own HMAC secret (`MCP_BOOKING_SPECIALIST_SECRET` vs. `MCP_KITCHEN_SPECIALIST_SECRET`) plus `CONFIGURED_HOST_ID = "concierge-host"`, `X-Host-Timestamp` (`±60s`), and atomic `SQLiteNonceReplayCache` (`nonce_ttl_seconds = 150s`). Loopback connectivity alone is never trusted.
 - **Tool Allow-Lists**: Enforced at MCP discovery (`McpToolset.tool_filter`), in ADK `before_tool_callback` (`ToolAuthorizationGuard`), and on the MCP server (`_require_verified_context`).
 
-### Human-in-the-Loop Approval Lifecycle (`src/app/approval_manager.py`)
+### Human-in-the-Loop Approval Lifecycle, Clock & Retry Protection (`src/app/approval_manager.py`, `src/agents/callbacks.py`)
 1. `request_booking_action` and `place_kitchen_order` are configured in `APPROVAL_GATED_TOOLS_DEFAULT`.
-2. Calling either tool in an agent run enters `before_tool_callback`, acquires a per-request `RequestState.proposal_lock` (at most one active proposal per request), calls `ApprovalManager.propose_action(...)` (`X-Execution-Phase: validate` over MCP), persists `PendingActionRecord` (`PENDING_APPROVAL`) with a SHA-256 `payload_hash` and `budget_snapshot`, and short-circuits further model calls for that turn cleanly.
-3. While `PENDING_APPROVAL` is active, additional `/api/v1/chat` messages return `status: "awaiting_approval"` with zero model/tool execution (except `cancel`, or automatic `EXPIRED` transition if past `APPROVAL_TTL_SECONDS`).
-4. Explicit approval at `POST /api/v1/approvals/{action_id}` atomically transitions `PENDING_APPROVAL -> EXECUTING` (`claim_approval_for_execution`), mints a 300s single-use signed `ApprovalGrantPayload`, executes once via MCP `X-Execution-Phase: execute` inside a single SQLite ACID transaction (`idempotency_execution_log`), and synchronizes the outcome into ADK session history (`sync_approval_decision`).
-5. Rejection, cancellation, or expiration never execute the mutation, and duplicate approvals return HTTP `409 ACTION_ALREADY_DECIDED`.
-6. If a mid-turn `BudgetExceededError` or `GuardSecurityError` aborts `Runner.run_async`, `ConciergeAgentRuntime._repair_incomplete_session_history(...)` repairs any unmatched `FunctionCall` once via `InMemorySessionService.append_event(...)` with a matching safe error `FunctionResponse` so subsequent turns remain valid.
+2. Injectable timezone-aware clock context (`CONCIERGE_TIMEZONE`, default `Asia/Kolkata`) injects current hotel local date/time (`today` and `tomorrow` ISO mapping) into all three agents per model turn via `before_model_callback`.
+3. Calling either gated tool enters `before_tool_callback`, acquires per-request `RequestState.proposal_lock` (at most one active proposal per request), enforces **request-scoped identical-payload deduplication** (`failed_validation_outcomes`, returning `DUPLICATE_INVALID_CALL` before MCP dispatch) and **terminal domain-state refusal blocking** (`TERMINAL_DOMAIN_ERROR_CODES`, halting retries and orchestrator cross-delegation loops via `DUPLICATE_VALIDATION_BLOCKED`), while still permitting genuinely corrected parameter retries within the unchanged `2`-call budget.
+4. Valid proposals run `ApprovalManager.propose_action(...)` (`X-Execution-Phase: validate` over MCP, emitting sanitized `payload_hash` and non-PII `error_reason` diagnostics without duplicate `execution_phase: "read"` events), persist `PendingActionRecord` (`PENDING_APPROVAL`) with `budget_snapshot`, and short-circuit further model calls cleanly.
+5. While `PENDING_APPROVAL` is active, additional `/api/v1/chat` messages return `status: "awaiting_approval"` with zero model/tool execution (except `cancel`, or automatic `EXPIRED` transition if past `APPROVAL_TTL_SECONDS`).
+6. Explicit approval at `POST /api/v1/approvals/{action_id}` atomically transitions `PENDING_APPROVAL -> EXECUTING` (`claim_approval_for_execution`), mints a 300s single-use signed `ApprovalGrantPayload`, executes once via MCP `X-Execution-Phase: execute` inside a single SQLite ACID transaction (`idempotency_execution_log`), and synchronizes the outcome into ADK session history (`sync_approval_decision`).
+7. Rejection, cancellation, or expiration never execute the mutation, and duplicate approvals return HTTP `409 ACTION_ALREADY_DECIDED`.
+8. If a mid-turn `BudgetExceededError` or `GuardSecurityError` aborts `Runner.run_async`, `ConciergeAgentRuntime._repair_incomplete_session_history(...)` repairs any unmatched `FunctionCall` once via `InMemorySessionService.append_event(...)` with a matching safe error `FunctionResponse` so subsequent turns remain valid.
 
 ### Configurable Execution Budgets (`BudgetConfig`, `src/app/config.py`)
 | Budget Limit | Env Var | Default | Enforcement Point |
@@ -117,7 +119,7 @@ python -m venv .venv
 python -m pip install -e ".[dev]"
 Copy-Item .env.example .env
 ```
-Edit `.env` to set a real `GOOGLE_API_KEY` and four **distinct** cryptographic secrets (`>= 16` chars each) for `MCP_HOST_SHARED_SECRET`, `MCP_BOOKING_SPECIALIST_SECRET`, `MCP_KITCHEN_SPECIALIST_SECRET`, and `MCP_APPROVAL_GRANT_SECRET`.
+Edit `.env` to set a real `GOOGLE_API_KEY`, confirm `CONCIERGE_MODEL=gemini-3.5-flash-lite` (the shared bare Gemini model ID passed to `OrchestratorAgent`, `BookingSpecialist`, and `KitchenSpecialist`; omit any `models/` prefix), and set four **distinct** cryptographic secrets (`>= 16` chars each) for `MCP_HOST_SHARED_SECRET`, `MCP_BOOKING_SPECIALIST_SECRET`, `MCP_KITCHEN_SPECIALIST_SECRET`, and `MCP_APPROVAL_GRANT_SECRET`.
 
 ### Start the Application
 Start the FastAPI host (with embedded lifecycle-managed MCP server on `127.0.0.1:8001` by default):
@@ -166,7 +168,8 @@ All automated unit, Phase 1 compatibility, MCP security, FastAPI HITL, and deter
 .\.venv\Scripts\python.exe -u -m pytest tests/unit tests/phase1_poc tests/integration -v
 ```
 
-- **Observed Offline Suite Result**: **`61 passed, 0 failed, 0 skipped`** (`13.33s`; using deterministic `BaseLlm` stubs in `tests/unit/test_agents_wiring_and_callbacks.py` and `tests/integration/test_e2e_reference_prompts.py`; live Gemini API execution is outstanding because no `GOOGLE_API_KEY` is configured in this environment).
+- **Observed Offline Suite Result**: **`68 passed, 0 failed, 0 skipped`** (`30.19s`, `39` ADK `plugins` deprecation warnings; deterministic `BaseLlm` stubs in `tests/unit/test_agents_wiring_and_callbacks.py` and `tests/integration/test_e2e_reference_prompts.py` covering `R1`–`R7`, frozen `2026-12-07` `Asia/Kolkata` clock resolution, identical/terminal retry blocking, changed-parameter bounded retries, and non-PII audit diagnostics).
+- **Live Gemini Status**: Live Gemini (`gemini-3.5-flash-lite`) `R1` passed before the latest clock/retry/schema/telemetry hardening updates; live `R1`–`R7` verification (specifically `R2`–`R7`) against the latest build remains pending local interactive execution with `.env` (`GOOGLE_API_KEY`).
 - **Submission Artifacts**:
   - Reference prompt traces: [`submission/evidence/`](submission/evidence/README.md)
   - One-page design note: [`submission/design-note.md`](submission/design-note.md)

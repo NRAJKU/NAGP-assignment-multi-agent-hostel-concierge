@@ -15,6 +15,7 @@ from src.mcp_server.security import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_MODEL_NAME = "gemini-3.5-flash-lite"
 APPROVAL_GATED_TOOLS_DEFAULT: frozenset[str] = frozenset({
     "request_booking_action",
     "place_kitchen_order",
@@ -85,7 +86,8 @@ class AppSettings(BaseModel):
     approval_ttl_seconds: int = Field(default=900, ge=1)
     approval_gated_tools: frozenset[str] = Field(default=APPROVAL_GATED_TOOLS_DEFAULT)
     budgets: BudgetConfig = Field(default_factory=BudgetConfig)
-    model_name: str = Field(default="gemini-2.5-flash", min_length=1)
+    model_name: str = Field(default=DEFAULT_MODEL_NAME, min_length=1)
+    hotel_timezone: str = Field(default="Asia/Kolkata", min_length=1)
     max_history_turns: int = Field(default=20, ge=1)
 
     def to_mcp_security_config(self) -> McpSecurityConfig:
@@ -137,6 +139,7 @@ class AppSettings(BaseModel):
             approval_grant_secret=os.environ["MCP_APPROVAL_GRANT_SECRET"],
             approval_ttl_seconds=int(os.environ.get("APPROVAL_TTL_SECONDS", "900")),
             budgets=budgets,
-            model_name=os.environ.get("CONCIERGE_MODEL", "gemini-2.5-flash"),
+            model_name=os.environ.get("CONCIERGE_MODEL", DEFAULT_MODEL_NAME).strip() or DEFAULT_MODEL_NAME,
+            hotel_timezone=os.environ.get("CONCIERGE_TIMEZONE", "Asia/Kolkata").strip() or "Asia/Kolkata",
             max_history_turns=int(os.environ.get("CONCIERGE_MAX_HISTORY_TURNS", "20")),
         )

@@ -50,14 +50,26 @@ class TrustedContext:
 
 @dataclass(slots=True)
 class RequestState:
-    """Per-request control state carrying budget tracker and paused approval handle."""
+    """Per-request control state carrying budget tracker, retry guards, and paused approval handle."""
 
     trusted_context: TrustedContext
     budget_tracker: BudgetTracker
     paused_action: PendingActionRecord | None = None
     paused_message: str | None = None
+    paused_specialist: str | None = None
+    paused_synthesis_done: bool = False
     terminal_error: BaseException | None = None
     proposal_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    failed_validation_outcomes: dict[tuple[str, str, str], dict[str, str]] = field(default_factory=dict)
+    terminal_tool_refusals: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
+    specialist_read_tools_ok: dict[str, set[str]] = field(default_factory=dict)
+    specialist_gated_attempted: set[str] = field(default_factory=set)
+    specialist_errors_seen: set[str] = field(default_factory=set)
+    parallel_read_outputs: dict[str, str] = field(default_factory=dict)
+    validation_attempts: int = 0
+    validation_failures: int = 0
+    proposals_created: int = 0
+    duplicate_retries_blocked: int = 0
 
 
 @dataclass(slots=True)

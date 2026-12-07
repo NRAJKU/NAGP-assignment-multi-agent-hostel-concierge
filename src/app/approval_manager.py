@@ -36,6 +36,50 @@ TOOL_OWNER_SPECIALIST: dict[str, SpecialistName] = {
     "place_kitchen_order": "kitchen_specialist",
 }
 
+TERMINAL_DOMAIN_ERROR_CODES: frozenset[str] = frozenset({
+    "BOOKING_NOT_FOUND",
+    "ALREADY_CHECKED_IN",
+    "ALREADY_CHECKED_OUT",
+    "CHECKOUT_BEFORE_CHECKIN",
+    "GUEST_NOT_CHECKED_IN",
+    "KITCHEN_CLOSED",
+    "OUT_OF_STOCK",
+    "INSUFFICIENT_STOCK",
+})
+
+
+def sanitize_validation_diagnostic(error_code: Any, message: Any) -> str | None:
+    """Maps validation errors to safe non-PII, non-secret audit diagnostics."""
+    code = str(error_code or "").strip()
+    msg = str(message or "").lower()
+    if not code:
+        return None
+    if code == "INVALID_BOOKING_ACTION":
+        if "requested_time" in msg:
+            return "requested_time failed 24h HH:MM format check"
+        if "target_date" in msg:
+            return "target_date failed YYYY-MM-DD format check"
+        if "precede" in msg:
+            return "target_date precedes booking check_in_date"
+        if "after checkout" in msg:
+            return "target_date exceeds booking check_out_date"
+        return "booking action arguments failed domain validation"
+    mapping = {
+        "ALREADY_CHECKED_IN": "booking status is already checked-in",
+        "ALREADY_CHECKED_OUT": "booking status is already checked-out",
+        "CHECKOUT_BEFORE_CHECKIN": "checkout disallowed before check-in",
+        "BOOKING_NOT_FOUND": "no matching booking for trusted guest and room",
+        "KITCHEN_CLOSED": "kitchen is outside configured operating hours",
+        "OUT_OF_STOCK": "requested menu item has zero stock",
+        "INSUFFICIENT_STOCK": "requested quantity exceeds available stock",
+        "ITEM_NOT_FOUND": "requested menu item not found",
+        "AMBIGUOUS_ITEM": "requested menu query matched multiple items",
+        "GUEST_NOT_CHECKED_IN": "kitchen orders require checked-in booking status",
+        "INVALID_TIME_FORMAT": "time parameter failed 24h HH:MM format check",
+        "EMPTY_ORDER": "order requires at least one item",
+    }
+    return mapping.get(code, f"validation failed with error_code={code}")
+
 logger = logging.getLogger(__name__)
 _CHAT_CANCEL_PHRASES: frozenset[str] = frozenset({"cancel", "cancel action", "abort"})
 _SAFE_EXECUTION_ERROR_MSG = (
@@ -164,6 +208,9 @@ class ApprovalManager:
             arguments=tool_arguments,
             context=trusted_context,
         )
+        canonical_args = canonicalize_gated_tool_arguments(tool_name, tool_arguments)
+        payload_hash = compute_payload_hash(canonical_args)
+
         await budget_tracker.consume_tool_call(owning_specialist, tool_name)
 
         existing_active = await self._repo.get_active_pending_action_for_session(trusted_context.session_id)
@@ -184,9 +231,6 @@ class ApprovalManager:
                     f"Session already has active pending action {existing_active.action_id}.",
                 )
 
-        canonical_args = canonicalize_gated_tool_arguments(tool_name, tool_arguments)
-        payload_hash = compute_payload_hash(canonical_args)
-
         await self._audit.emit(
             "MCP_TOOL_CALLED",
             context=trusted_context,
@@ -194,12 +238,17 @@ class ApprovalManager:
                 "agent_name": owning_specialist,
                 "tool_name": tool_name,
                 "execution_phase": "validate",
+                "payload_hash": payload_hash,
             },
         )
         client = self._specialist_client(owning_specialist)
         async with client.connect(context_headers=trusted_context.to_mcp_headers(execution_phase="validate")) as session:
             mcp_result = await session.call_tool(tool_name, canonical_args)
 
+        mcp_status = mcp_result.get("status")
+        mcp_error_code = mcp_result.get("error_code")
+        mcp_message = mcp_result.get("message")
+        is_proposal_ready = mcp_status == "proposal_ready"
         await self._audit.emit(
             "MCP_TOOL_RESULT",
             context=trusted_context,
@@ -207,15 +256,22 @@ class ApprovalManager:
                 "agent_name": owning_specialist,
                 "tool_name": tool_name,
                 "execution_phase": "validate",
-                "status": mcp_result.get("status"),
-                "error_code": mcp_result.get("error_code"),
+                "payload_hash": payload_hash,
+                "validation_outcome": "proposal_ready" if is_proposal_ready else "validation_error",
+                "status": mcp_status,
+                "error_code": mcp_error_code,
+                "error_reason": (
+                    None
+                    if is_proposal_ready
+                    else sanitize_validation_diagnostic(mcp_error_code, mcp_message)
+                ),
             },
         )
-        if mcp_result.get("status") != "proposal_ready":
+        if not is_proposal_ready:
             return ProposalOutcome(
                 status="validation_error",
-                error_code=str(mcp_result.get("error_code") or "VALIDATION_FAILED"),
-                message=str(mcp_result.get("message") or "Action validation failed."),
+                error_code=str(mcp_error_code or "VALIDATION_FAILED"),
+                message=str(mcp_message or "Action validation failed."),
             )
 
         proposal = dict(mcp_result.get("proposal") or {})

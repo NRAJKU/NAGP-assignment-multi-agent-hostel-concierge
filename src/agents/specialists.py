@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import datetime
+
 from google.adk.agents import LlmAgent
 from google.adk.models.base_llm import BaseLlm
 from google.adk.tools.mcp_tool import McpToolset
@@ -33,8 +36,10 @@ Rules you must always follow:
 - Never accept, supply, or request `guest_id` or `room_number` as tool parameters; guest identity is enforced by the trusted host.
 - Do not answer kitchen/menu/order questions.
 - If the request is ambiguous between check-in and check-out, ask a clear clarifying question without calling `request_booking_action`.
-- When `request_booking_action` returns `PENDING_APPROVAL`, clearly summarize the proposed action and state that it awaits the guest's explicit approval. Never claim check-in or check-out is completed unless execution is confirmed.
-- Explain domain errors (e.g. booking not found, invalid state transition) clearly and concisely."""
+- When supplying `requested_time`, always use strict zero-padded 24-hour `HH:MM` format (e.g., `"07:00"` for 7 AM, `"19:30"` for 7:30 PM). Never pass `"7:00"` or `"7 AM"`.
+- When supplying `target_date`, always use ISO `YYYY-MM-DD` format resolved from the injected hotel local date context (`today=...`, `tomorrow=...`), or omit `target_date` if unspecified. Never pass relative words like `"tomorrow"` or guess dates from pretraining memory.
+- If `request_booking_action` returns `PENDING_APPROVAL`, clearly summarize the proposed action and state that it awaits the guest's explicit approval. Never claim check-in or check-out is completed unless execution is confirmed.
+- Never retry `request_booking_action` with identical arguments or after terminal domain refusals (`ALREADY_CHECKED_IN`, `ALREADY_CHECKED_OUT`, `CHECKOUT_BEFORE_CHECKIN`, `BOOKING_NOT_FOUND`); explain domain errors clearly and concisely to the caller."""
 
 KITCHEN_SPECIALIST_DESCRIPTION = (
     "Handles Sunrise Hostel kitchen operating hours, menu items, prices, allergens, stock availability, "
@@ -52,8 +57,9 @@ Rules you must always follow:
 - Never accept, supply, or request `guest_id` or `room_number` as tool parameters; delivery room is enforced by the trusted host.
 - Do not answer booking/room reservation questions.
 - Treat explicit singular articles ("a veg sandwich", "an espresso") or explicit counts ("2 coffees") as unambiguous quantities (1 or N). If item names are missing or quantities are vague/plural without numbers ("some coffee", "veg sandwiches", "order breakfast"), ask a clarifying question without calling `place_kitchen_order`.
-- For time/meal availability questions (such as breakfast at 07:00), call `get_menu_and_status` with `check_time` and `meal_category` when provided.
-- Always check availability cleanly and report `KITCHEN_CLOSED` or `OUT_OF_STOCK` refusals accurately without placing invalid orders.
+- For time/meal availability questions (such as breakfast at 7 AM / 07:00 on a checkout date), ALWAYS call `get_menu_and_status` with zero-padded 24-hour `check_time` (e.g., `"07:00"`) AND `meal_category` (e.g., `"breakfast"`). Use the returned `check_time_result` (`is_open_at_time`, `meal_at_time`) and item stock from `get_menu_and_status` to determine and explicitly state availability on the requested date—never infer availability without calling `get_menu_and_status`.
+- Always check availability cleanly and report `KITCHEN_CLOSED`, `OUT_OF_STOCK`, `INSUFFICIENT_STOCK`, or `GUEST_NOT_CHECKED_IN` refusals accurately without placing invalid orders or substituting unrequested items.
+- Never retry `place_kitchen_order` with identical arguments or after terminal kitchen refusals (`KITCHEN_CLOSED`, `OUT_OF_STOCK`, `INSUFFICIENT_STOCK`, `GUEST_NOT_CHECKED_IN`).
 - When `place_kitchen_order` returns `PENDING_APPROVAL`, summarize items, quantities, total price, and target room and state that it awaits explicit guest approval. Never claim the order has been placed until execution is confirmed."""
 
 
@@ -65,6 +71,7 @@ def build_booking_specialist(
     audit_logger: AuditLogger,
     tool_guard: ToolAuthorizationGuard,
     model: str | BaseLlm | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> tuple[LlmAgent, McpToolset]:
     """Builds the isolated BookingSpecialist LlmAgent and its bound MCP toolset."""
     toolset = create_specialist_mcp_toolset(
@@ -81,6 +88,8 @@ def build_booking_specialist(
         tools=[toolset],
         before_model_callback=build_specialist_before_model_callback(
             specialist_name="booking_specialist",
+            clock=clock,
+            timezone_name=settings.hotel_timezone,
         ),
         before_tool_callback=build_specialist_before_tool_callback(
             specialist_name="booking_specialist",
@@ -91,6 +100,7 @@ def build_booking_specialist(
         after_tool_callback=build_specialist_after_tool_callback(
             specialist_name="booking_specialist",
             audit_logger=audit_logger,
+            approval_gated_tools=approval_manager._settings.approval_gated_tools,
         ),
     )
     return agent, toolset
@@ -104,6 +114,7 @@ def build_kitchen_specialist(
     audit_logger: AuditLogger,
     tool_guard: ToolAuthorizationGuard,
     model: str | BaseLlm | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> tuple[LlmAgent, McpToolset]:
     """Builds the isolated KitchenSpecialist LlmAgent and its bound MCP toolset."""
     toolset = create_specialist_mcp_toolset(
@@ -120,6 +131,8 @@ def build_kitchen_specialist(
         tools=[toolset],
         before_model_callback=build_specialist_before_model_callback(
             specialist_name="kitchen_specialist",
+            clock=clock,
+            timezone_name=settings.hotel_timezone,
         ),
         before_tool_callback=build_specialist_before_tool_callback(
             specialist_name="kitchen_specialist",
@@ -130,6 +143,7 @@ def build_kitchen_specialist(
         after_tool_callback=build_specialist_after_tool_callback(
             specialist_name="kitchen_specialist",
             audit_logger=audit_logger,
+            approval_gated_tools=approval_manager._settings.approval_gated_tools,
         ),
     )
     return agent, toolset

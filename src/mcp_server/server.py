@@ -133,10 +133,35 @@ def build_mcp_server(
 
     @mcp_server.tool()
     async def request_booking_action(
-        action: BookingActionType,
-        requested_time: Annotated[str | None, Field(default=None)] = None,
-        target_date: Annotated[str | None, Field(default=None)] = None,
-        notes: Annotated[str | None, Field(default=None, max_length=200)] = None,
+        action: Annotated[
+            BookingActionType,
+            Field(description="Explicit booking action: 'check_in' or 'check_out'. Must never be guessed."),
+        ],
+        requested_time: Annotated[
+            str | None,
+            Field(
+                default=None,
+                description="Optional requested local time in zero-padded 24-hour HH:MM format, e.g. '07:00'.",
+            ),
+        ] = None,
+        target_date: Annotated[
+            str | None,
+            Field(
+                default=None,
+                description=(
+                    "Optional target ISO date in YYYY-MM-DD format, e.g. '2026-12-08'. "
+                    "Never pass relative words like 'tomorrow'."
+                ),
+            ),
+        ] = None,
+        notes: Annotated[
+            str | None,
+            Field(
+                default=None,
+                max_length=200,
+                description="Optional brief note such as early checkout request.",
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Validates or executes (with approval grant) check-in or check-out for the trusted guest."""
         try:
@@ -241,9 +266,28 @@ def build_mcp_server(
 
     @mcp_server.tool()
     async def get_menu_and_status(
-        query: Annotated[str | None, Field(default=None, max_length=100)] = None,
-        meal_category: MealCategory | None = None,
-        check_time: Annotated[str | None, Field(default=None)] = None,
+        query: Annotated[
+            str | None,
+            Field(
+                default=None,
+                max_length=100,
+                description="Optional case-insensitive menu item substring filter (e.g. 'coffee'), or null for all items.",
+            ),
+        ] = None,
+        meal_category: Annotated[
+            MealCategory | None,
+            Field(
+                default=None,
+                description="Optional meal filter: 'breakfast', 'lunch', 'dinner', or 'all_day'.",
+            ),
+        ] = None,
+        check_time: Annotated[
+            str | None,
+            Field(
+                default=None,
+                description="Optional hypothetical 24-hour HH:MM time to check meal availability, e.g. '07:00'.",
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Returns kitchen hours, current open/closed status, and menu items with stock and allergens."""
         try:
@@ -271,8 +315,22 @@ def build_mcp_server(
 
     @mcp_server.tool()
     async def place_kitchen_order(
-        items: Annotated[list[OrderLineInput], Field(min_length=1, max_length=20)],
-        special_instructions: Annotated[str | None, Field(default=None, max_length=200)] = None,
+        items: Annotated[
+            list[OrderLineInput],
+            Field(
+                min_length=1,
+                max_length=20,
+                description="Non-empty list of ordered menu lines with item_id_or_name and integer quantity >= 1.",
+            ),
+        ],
+        special_instructions: Annotated[
+            str | None,
+            Field(
+                default=None,
+                max_length=200,
+                description="Optional preparation or delivery note (up to 200 characters).",
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         """Validates or executes (with approval grant) a kitchen order to the trusted guest's room."""
         try:

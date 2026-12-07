@@ -175,7 +175,8 @@ All security-relevant and operational transitions emit structured JSON log recor
 | :--- | :--- | :--- |
 | `REQUEST_STARTED` / `REQUEST_COMPLETED` | Host `/chat` lifecycle | `timestamp`, `request_id`, `correlation_id`, `session_id`, `guest_id`, `room_number`, `status` |
 | `SPECIALIST_DELEGATED` | `OrchestratorAgent` invokes `AgentTool` | `request_id`, `specialist_name`, `instruction_preview` |
-| `MCP_TOOL_CALLED` / `MCP_TOOL_RESULT` | MCP client -> server call | `request_id`, `agent_name`, `tool_name`, `execution_phase`, `status`, `error_code` |
+| `MCP_TOOL_CALLED` / `MCP_TOOL_RESULT` | MCP client -> server call | `request_id`, `agent_name`, `tool_name`, `execution_phase` (`validate`/`execute` via `ApprovalManager`; `read` via non-gated specialist tools), `payload_hash`, `validation_outcome`, `status`, `error_code`, sanitized `error_reason` (no PII/secrets) |
+| `DUPLICATE_VALIDATION_BLOCKED` | Identical invalid payload or terminal domain refusal blocked before MCP / re-delegation | `request_id`, `agent_name`, `tool_name`, `payload_hash`, `original_error_code`, `error_reason`, `reason` |
 | `APPROVAL_REQUESTED` | `PendingAction` created (`PENDING_APPROVAL`) | `action_id`, `session_id`, `guest_id`, `room_number`, `tool_name`, `payload_hash` |
 | `APPROVAL_DECIDED` | Guest approves/rejects/cancels/expires | `action_id`, `decision`, `new_state`, `guest_id` |
 | `SECURITY_ALLOWLIST_DENIED` | Agent requests tool outside allow-list | `request_id`, `agent_name`, `tool_name` |

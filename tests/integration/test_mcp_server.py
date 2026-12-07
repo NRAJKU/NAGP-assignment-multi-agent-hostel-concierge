@@ -281,6 +281,14 @@ async def test_mcp_tool_count_and_strict_schemas(tmp_path: Path) -> None:
                 assert schema.get("additionalProperties") is False, f"{tool.name} schema missing additionalProperties:false"
                 props = set((schema.get("properties") or {}).keys())
                 assert props.isdisjoint(FORBIDDEN_MODEL_ARG_KEYS), f"{tool.name} exposes forbidden identity keys: {props}"
+                if tool.name == "request_booking_action":
+                    props_map = schema["properties"]
+                    assert "HH:MM" in props_map["requested_time"]["description"]
+                    assert "YYYY-MM-DD" in props_map["target_date"]["description"]
+                if tool.name == "get_menu_and_status":
+                    assert "HH:MM" in schema["properties"]["check_time"]["description"]
+                if tool.name == "place_kitchen_order":
+                    assert schema["properties"]["items"].get("description")
     assert captured_repo is not None
     assert captured_repo._conn is None
 

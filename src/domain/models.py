@@ -214,8 +214,16 @@ class MenuAndStatusResult(BaseModel):
 class OrderLineInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    item_id_or_name: str = Field(min_length=1, max_length=80)
-    quantity: int = Field(ge=1, le=20)
+    item_id_or_name: str = Field(
+        min_length=1,
+        max_length=80,
+        description="Menu item ID (e.g. 'M001') or exact/unique item name (e.g. 'Veg Sandwich').",
+    )
+    quantity: int = Field(
+        ge=1,
+        le=20,
+        description="Integer count of units to order (1 to 20).",
+    )
 
 
 class ResolvedOrderLine(BaseModel):

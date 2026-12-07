@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 import logging
 from typing import Any
 import uuid
@@ -53,6 +55,7 @@ class ConciergeAgentRuntime:
         approval_manager: ApprovalManager,
         audit_logger: AuditLogger,
         agent_models: AgentModels | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._settings = settings
         self._approval_manager = approval_manager
@@ -67,6 +70,7 @@ class ConciergeAgentRuntime:
             audit_logger=audit_logger,
             tool_guard=self._tool_guard,
             model=models.booking_specialist,
+            clock=clock,
         )
         self.kitchen_specialist, self.kitchen_toolset = build_kitchen_specialist(
             settings=settings,
@@ -75,6 +79,7 @@ class ConciergeAgentRuntime:
             audit_logger=audit_logger,
             tool_guard=self._tool_guard,
             model=models.kitchen_specialist,
+            clock=clock,
         )
         self.orchestrator = build_orchestrator_agent(
             settings=settings,
@@ -83,6 +88,7 @@ class ConciergeAgentRuntime:
             audit_logger=audit_logger,
             tool_guard=self._tool_guard,
             model=models.orchestrator,
+            clock=clock,
         )
         self.app = App(
             name=ADK_APP_NAME,
@@ -299,6 +305,19 @@ class ConciergeAgentRuntime:
 
         if req_state.paused_action is not None:
             pa = req_state.paused_action
+            base_paused = req_state.paused_message or pa.proposal_summary
+            if req_state.parallel_read_outputs:
+                synthesized = final_text.strip()
+                if synthesized and req_state.paused_synthesis_done:
+                    combined = synthesized
+                    if pa.action_id not in combined:
+                        combined = f"{combined}\n\n{base_paused}"
+                else:
+                    combined = "\n\n".join(
+                        [*req_state.parallel_read_outputs.values(), base_paused]
+                    )
+            else:
+                combined = base_paused
             return {
                 "status": "awaiting_approval",
                 "session_id": ctx.session_id,
@@ -309,7 +328,7 @@ class ConciergeAgentRuntime:
                 "proposal_summary": pa.proposal_summary,
                 "proposal": pa.proposal_details,
                 "expires_at": pa.expires_at.isoformat(),
-                "message": req_state.paused_message or pa.proposal_summary,
+                "message": combined,
             }
 
         reply = final_text.strip() or (error_text or "Unable to produce a concierge response.")

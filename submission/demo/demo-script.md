@@ -33,6 +33,6 @@
   3. Point out `_repair_incomplete_session_history` keeping ADK session history valid even after mid-turn cancellation.
 
 ## Segment 5 — Closing Summary (3:20 – 3:40)
-- **Visual**: Repository layout (`src/agents/`, `src/app/`, `src/mcp_server/`, `src/domain/`, `submission/`) and final passing pytest summary.
+- **Visual**: Repository layout (`src/agents/`, `src/app/`, `src/mcp_server/`, `src/domain/`, `submission/`) and final passing pytest summary (`68 passed, 0 failed, 0 skipped`).
 - **Narration**:
-  "To recap: tool allow-lists, human approval pause/resume with single-use grants, execution budgets, and Room 305 trusted identity isolation are all enforced deterministically in Python code outside the prompts. Thank you."
+  "To recap: tool allow-lists, human approval pause/resume with single-use grants, execution budgets with duplicate-retry blocking, Asia/Kolkata date grounding, and Room 305 trusted identity isolation are all enforced deterministically in Python code outside the prompts. Thank you."

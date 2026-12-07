@@ -879,3 +879,402 @@ async def test_e2e_parallel_mutation_proposals_accept_at_most_one_pending_action
                 orders_post = await container.repository.count_orders_for_guest("G003")
                 # Strictly one side-effect occurred (whichever tool won the request-scoped proposal_lock).
                 assert (booking_post.status == "checked-out") ^ (orders_post == 1)
+
+
+@pytest.mark.asyncio
+async def test_e2e_r2_tomorrow_resolves_2026_12_08_with_format_recovery_and_approval(
+    tmp_path: Path,
+) -> None:
+    """Verifies frozen 2026-12-07 clock injects tomorrow=2026-12-08, recovers 7:00->07:00 within budget, and executes once."""
+
+    def _r2_orch(req: LlmRequest) -> types.Content:
+        _, _, tr = _turn_user_texts_and_tool_responses(req)
+        sys_inst = str(req.config.system_instruction or "")
+        assert "tomorrow=2026-12-08" in sys_inst
+        if not tr:
+            return types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            name="booking_specialist",
+                            id="r2_rec_b",
+                            args={"request": "Arrange checkout for tomorrow (2026-12-08) at 07:00."},
+                        )
+                    )
+                ],
+            )
+        return types.Content(role="model", parts=[types.Part.from_text(text=str(tr[-1][1]))])
+
+    def _r2_book(req: LlmRequest) -> types.Content:
+        _, _, tr = _turn_user_texts_and_tool_responses(req)
+        sys_inst = str(req.config.system_instruction or "")
+        assert "tomorrow=2026-12-08" in sys_inst
+        if not tr:
+            # First call simulates unpadded '7:00' mistake -> MCP INVALID_BOOKING_ACTION
+            return types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            name="request_booking_action",
+                            id="r2_try_1",
+                            args={"action": "check_out", "requested_time": "7:00", "target_date": "2026-12-08"},
+                        )
+                    )
+                ],
+            )
+        if len(tr) == 1 and tr[0][1].get("error_code") == "INVALID_BOOKING_ACTION":
+            # Corrected parameters resolve '07:00' + '2026-12-08' within existing budget=2
+            return types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            name="request_booking_action",
+                            id="r2_try_2",
+                            args={"action": "check_out", "requested_time": "07:00", "target_date": "2026-12-08"},
+                        )
+                    )
+                ],
+            )
+        return types.Content(role="model", parts=[types.Part.from_text(text=json.dumps(tr[-1][1]))])
+
+    app = create_app(
+        settings=_settings_for(tmp_path),
+        manage_mcp_server=True,
+        principal_resolver=_principal_g003,
+        agent_models=AgentModels(
+            orchestrator=DeterministicConciergeLlm(role="orchestrator", handler=_r2_orch),
+            booking_specialist=DeterministicConciergeLlm(role="booking_specialist", handler=_r2_book),
+            kitchen_specialist=DeterministicConciergeLlm(
+                role="kitchen_specialist",
+                handler=lambda _req: types.Content(role="model", parts=[types.Part.from_text(text="Unused")]),
+            ),
+        ),
+        clock=lambda: datetime(2026, 12, 7, 13, 54, tzinfo=KOLKATA_TZ),
+    )
+    async with app.router.lifespan_context(app):
+        container = app.state.container
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            chat_res = await client.post(
+                "/api/v1/chat",
+                json={
+                    "session_id": "sess_r2_fix",
+                    "message": "I would like to check out tomorrow at 7 AM. Can you arrange that for me?",
+                },
+            )
+            assert chat_res.status_code == 200
+            body = chat_res.json()
+            assert body["status"] == "awaiting_approval"
+            assert body["proposal"]["target_date"] == "2026-12-08"
+            assert body["proposal"]["requested_time"] == "07:00"
+            snap = body["budget_snapshot"]
+            assert snap["request_booking_action_calls"] == 2
+            assert snap["validation_attempts"] == 2
+            assert snap["validation_failures"] == 1
+            assert snap["proposals_created"] == 1
+
+            # Approve -> single-use grant executes once; duplicate approve returns 409
+            app_res = await client.post(
+                f"/api/v1/approvals/{body['action_id']}",
+                json={"session_id": "sess_r2_fix", "decision": "approve"},
+            )
+            assert app_res.status_code == 200 and app_res.json()["status"] == "completed"
+            dup_res = await client.post(
+                f"/api/v1/approvals/{body['action_id']}",
+                json={"session_id": "sess_r2_fix", "decision": "approve"},
+            )
+            assert dup_res.status_code == 409
+            booking = await container.repository.get_booking_for_trusted_guest(guest_id="G003", room_number="305")
+            assert booking.status == "checked-out"
+            assert booking.requested_checkout_date is not None
+            assert booking.requested_checkout_date.isoformat() == "2026-12-08"
+
+
+@pytest.mark.asyncio
+async def test_e2e_r3_kitchen_closed_refusal_never_loops_into_budget_exceeded(tmp_path: Path) -> None:
+    """Verifies KITCHEN_CLOSED stops retries/re-delegations cleanly over HTTP instead of hitting BUDGET_EXCEEDED."""
+
+    def _r3_orch_loop(req: LlmRequest) -> types.Content:
+        _, _, tr = _turn_user_texts_and_tool_responses(req)
+        # Stub intentionally attempts re-delegation on error; code guard blocks 2nd delegation cleanly
+        if len(tr) < 2 and (not tr or tr[-1][1].get("status") != "ok"):
+            return types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            name="kitchen_specialist",
+                            id=f"r3_orch_{len(tr)}",
+                            args={"request": "Order 1 Veg Sandwich and 1 Coffee"},
+                        )
+                    )
+                ],
+            )
+        return types.Content(
+            role="model",
+            parts=[types.Part.from_text(text=f"Kitchen closed: {json.dumps(tr[-1][1])}")],
+        )
+
+    def _r3_kit_loop(req: LlmRequest) -> types.Content:
+        _, _, tr = _turn_user_texts_and_tool_responses(req)
+        if len(tr) < 2:
+            return types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            name="place_kitchen_order",
+                            id=f"r3_k_{len(tr)}",
+                            args={"items": [{"item_id_or_name": "Veg Sandwich" if not tr else "Coffee", "quantity": 1}]},
+                        )
+                    )
+                ],
+            )
+        return types.Content(role="model", parts=[types.Part.from_text(text=str(tr[-1][1].get("message", "")))])
+
+    app = create_app(
+        settings=_settings_for(tmp_path),
+        manage_mcp_server=True,
+        principal_resolver=_principal_g003,
+        agent_models=AgentModels(
+            orchestrator=DeterministicConciergeLlm(role="orchestrator", handler=_r3_orch_loop),
+            booking_specialist=DeterministicConciergeLlm(
+                role="booking_specialist",
+                handler=lambda _req: types.Content(role="model", parts=[types.Part.from_text(text="Unused")]),
+            ),
+            kitchen_specialist=DeterministicConciergeLlm(role="kitchen_specialist", handler=_r3_kit_loop),
+        ),
+        clock=lambda: datetime(2026, 12, 7, 16, 0, tzinfo=KOLKATA_TZ),  # 16:00 IST -> kitchen closed
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:8000",
+        ) as client:
+            res = await client.post(
+                "/api/v1/chat",
+                json={"session_id": "sess_r3_closed_guard", "message": "Order a veg sandwich and a coffee."},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["status"] == "ok"  # Did NOT become status='limit_reached'
+            assert "KITCHEN_CLOSED" in body["message"]
+            snap = body["budget_snapshot"]
+            assert snap["place_kitchen_order_calls"] == 1
+            assert snap["kitchen_specialist_calls"] == 1
+            assert snap["duplicate_retries_blocked"] >= 1
+            assert snap["proposals_created"] == 0
+
+
+@pytest.mark.asyncio
+async def test_e2e_r5_parallel_checkout_proposal_and_breakfast_check(tmp_path: Path) -> None:
+    """E2E R5 combined checkout proposal + 07:00 breakfast check over HTTP with pause preservation."""
+    import asyncio
+
+    for order_mode in ("booking-first", "kitchen-first"):
+        first_done = asyncio.Event()
+
+        def _make_models(mode: str = order_mode, gate: asyncio.Event = first_done) -> AgentModels:
+            class _AsyncStub(BaseLlm):
+                model: str = "stub-gemini"
+                role: str = "orchestrator"
+                async_fn: Any = None
+
+                async def generate_content_async(
+                    self, llm_request: LlmRequest, stream: bool = False
+                ) -> AsyncGenerator[LlmResponse, None]:
+                    yield LlmResponse(content=await self.async_fn(llm_request), turn_complete=True)
+
+            async def _orch(req: LlmRequest) -> types.Content:
+                _, _, tr = _turn_user_texts_and_tool_responses(req)
+                if not tr:
+                    book_fc = types.Part(
+                        function_call=types.FunctionCall(
+                            name="booking_specialist",
+                            id="r5p_book",
+                            args={"request": "Arrange checkout on 2026-12-08 at 07:00."},
+                        )
+                    )
+                    kit_fc = types.Part(
+                        function_call=types.FunctionCall(
+                            name="kitchen_specialist",
+                            id="r5p_kit",
+                            args={"request": "Check breakfast readiness at 07:00 on 2026-12-08."},
+                        )
+                    )
+                    parts = [kit_fc, book_fc] if mode == "kitchen-first" else [book_fc, kit_fc]
+                    return types.Content(role="model", parts=parts)
+                kit_msg = ""
+                act_id = ""
+                for name, payload in tr:
+                    if name == "kitchen_specialist":
+                        kit_msg = str(payload.get("result") or "")
+                    elif name == "booking_specialist":
+                        act_id = str(payload.get("action_id") or "")
+                assert kit_msg and act_id
+                return types.Content(
+                    role="model",
+                    parts=[
+                        types.Part.from_text(
+                            text=(
+                                f"{kit_msg} Your checkout request ({act_id}) for 2026-12-08 at 07:00 "
+                                "is awaiting your explicit approval."
+                            )
+                        )
+                    ],
+                )
+
+            async def _book(req: LlmRequest) -> types.Content:
+                if mode == "kitchen-first":
+                    await gate.wait()
+                _, _, tr = _turn_user_texts_and_tool_responses(req)
+                if not tr:
+                    return types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name="get_my_booking",
+                                    id="r5p_get_book",
+                                    args={},
+                                )
+                            )
+                        ],
+                    )
+                if len(tr) == 1:
+                    return types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name="request_booking_action",
+                                    id="r5p_req_book",
+                                    args={"action": "check_out", "requested_time": "07:00", "target_date": "2026-12-08"},
+                                )
+                            )
+                        ],
+                    )
+                return types.Content(role="model", parts=[types.Part.from_text(text=json.dumps(tr[-1][1]))])
+
+            async def _kit(req: LlmRequest) -> types.Content:
+                if mode == "booking-first":
+                    await gate.wait()
+                _, _, tr = _turn_user_texts_and_tool_responses(req)
+                if not tr:
+                    return types.Content(
+                        role="model",
+                        parts=[
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name="get_menu_and_status",
+                                    id="r5p_get_kit",
+                                    args={"check_time": "07:00", "meal_category": "breakfast"},
+                                )
+                            )
+                        ],
+                    )
+                res_dict = tr[0][1]
+                ctr = res_dict["check_time_result"]
+                assert ctr["check_time"] == "07:00" and ctr["is_open_at_time"] is True
+                reply = (
+                    "Breakfast will be ready at 07:00 on 2026-12-08 (breakfast window 07:00-10:30 Asia/Kolkata). "
+                    "In-stock items include Veg Sandwich, Coffee, Peanut Butter Toast, and Masala Chai."
+                )
+                if mode == "kitchen-first":
+                    gate.set()
+                return types.Content(role="model", parts=[types.Part.from_text(text=reply)])
+
+            return AgentModels(
+                orchestrator=_AsyncStub(role="orchestrator", async_fn=_orch),
+                booking_specialist=_AsyncStub(role="booking_specialist", async_fn=_book),
+                kitchen_specialist=_AsyncStub(role="kitchen_specialist", async_fn=_kit),
+            )
+
+        app = create_app(
+            settings=_settings_for(tmp_path / order_mode),
+            manage_mcp_server=True,
+            principal_resolver=_principal_g003,
+            agent_models=_make_models(),
+            clock=lambda: datetime(2026, 12, 7, 19, 44, tzinfo=KOLKATA_TZ),
+        )
+        async with app.router.lifespan_context(app):
+            container = app.state.container
+            if order_mode == "booking-first":
+                orig_propose = container.approval_manager.propose_action
+
+                async def _wrapped_propose(*args: Any, gate: asyncio.Event = first_done, fn=orig_propose, **kwargs: Any):
+                    out = await fn(*args, **kwargs)
+                    gate.set()
+                    return out
+
+                container.approval_manager.propose_action = _wrapped_propose  # type: ignore[method-assign]
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:8000",
+            ) as client:
+                sess_id = f"sess_r5_{order_mode}"
+                res = await client.post(
+                    "/api/v1/chat",
+                    json={
+                        "session_id": sess_id,
+                        "message": "I need to check out tomorrow at 7 AM. Also, can you confirm whether breakfast will be ready for me before I leave?",
+                    },
+                )
+                assert res.status_code == 200
+                body = res.json()
+                assert body["status"] == "awaiting_approval"
+                act_id = body["action_id"]
+                assert body["proposal"]["target_date"] == "2026-12-08"
+                assert body["proposal"]["requested_time"] == "07:00"
+                assert act_id in body["message"]
+                assert "Breakfast will be ready at 07:00 on 2026-12-08" in body["message"]
+
+                snap = body["budget_snapshot"]
+                assert snap["booking_specialist_calls"] == 1
+                assert snap["kitchen_specialist_calls"] == 1
+                assert snap["get_my_booking_calls"] == 1
+                assert snap["request_booking_action_calls"] == 1
+                assert snap["get_menu_and_status_calls"] == 1
+                assert snap["place_kitchen_order_calls"] == 0
+
+                # No DB mutation before explicit guest approval.
+                booking_pre = await container.repository.get_booking_for_trusted_guest(guest_id="G003", room_number="305")
+                assert booking_pre.status == "checked-in"
+
+                # Paused follow-up consumes 0 specialist/MCP calls and stays awaiting_approval.
+                follow = await client.post(
+                    "/api/v1/chat",
+                    json={"session_id": sess_id, "message": "Are you still there?"},
+                )
+                assert follow.status_code == 200
+                f_body = follow.json()
+                assert f_body["status"] == "awaiting_approval"
+                assert f_body["action_id"] == act_id
+                f_snap = f_body["budget_snapshot"]
+                assert f_snap["booking_specialist_calls"] == 0
+                assert f_snap["kitchen_specialist_calls"] == 0
+                assert f_snap["get_menu_and_status_calls"] == 0
+                assert f_snap["request_booking_action_calls"] == 0
+
+                # Explicit approve executes once; duplicate approve returns 409.
+                app_res = await client.post(
+                    f"/api/v1/approvals/{act_id}",
+                    json={"session_id": sess_id, "decision": "approve"},
+                )
+                assert app_res.status_code == 200 and app_res.json()["status"] == "completed"
+                dup_res = await client.post(
+                    f"/api/v1/approvals/{act_id}",
+                    json={"session_id": sess_id, "decision": "approve"},
+                )
+                assert dup_res.status_code == 409
+                booking_post = await container.repository.get_booking_for_trusted_guest(guest_id="G003", room_number="305")
+                assert booking_post.status == "checked-out"
+                assert booking_post.requested_checkout_time == "07:00"
+                assert booking_post.requested_checkout_date is not None
+                assert booking_post.requested_checkout_date.isoformat() == "2026-12-08"

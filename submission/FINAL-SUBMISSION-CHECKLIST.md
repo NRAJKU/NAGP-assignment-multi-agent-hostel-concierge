@@ -1,6 +1,6 @@
 # Final Submission Checklist — Sunrise Hostel Concierge (Task 1)
 
-This checklist reflects verified repository status at the end of Phase 6. Each required deliverable from [Assignment- Band 3.2 plus.pdf](../Assignment-%20Band%203.2%20plus.pdf) is categorized accurately as `COMPLETE`, `PARTIAL`, or `BLOCKED`.
+This checklist reflects verified repository status for the final Task 1 submission package. Each required deliverable from [Assignment- Band 3.2 plus.pdf](../Assignment-%20Band%203.2%20plus.pdf) is categorized accurately as `COMPLETE`, `PARTIAL`, or `BLOCKED`.
 
 ---
 
@@ -10,7 +10,7 @@ This checklist reflects verified repository status at the end of Phase 6. Each r
 | :-: | :--- | :---: | :--- |
 | **1** | **Working Code & `README.md`** | **COMPLETE** | `src/` (`domain/`, `mcp_server/`, `app/`, `agents/`), `.env.example`, runnable entrypoints (`.\.venv\Scripts\python.exe -m src.app.api` & `uvicorn src.app.api:create_app_from_env --factory`), and full [README.md](../README.md). |
 | **2** | **Mock Data Files** | **COMPLETE** | Plain JSON seed fixtures in [data/guests_bookings.json](../data/guests_bookings.json) (5 guests: `checked-out`, `booked`, `checked-in`), [data/menu.json](../data/menu.json) (7 items: stock-`0` `M004`, `"peanuts"` allergen `M003`, `Veg Sandwich`, `Coffee`), and [data/kitchen_hours.json](../data/kitchen_hours.json) (`Asia/Kolkata` meals). Seeded cleanly into runtime SQLite (`runtime/concierge.db`). |
-| **3** | **`R1`–`R7` Reference Prompt Traces / Outputs** | **PARTIAL** | All 7 traces genuinely captured from live FastAPI + ADK `Runner` + Streamable HTTP MCP + SQLite under `submission/evidence/` ([R1](evidence/R1_booking_lookup.md)–[R7](evidence/R7_out_of_scope_refusal.md), [evidence/README.md](evidence/README.md)) using **deterministic offline `BaseLlm` stubs**. Live Gemini traces require local `GOOGLE_API_KEY` execution. |
+| **3** | **`R1`–`R7` Reference Prompt Traces / Outputs** | **PARTIAL** | All 7 deterministic offline traces are captured in `submission/evidence/` ([R1](evidence/R1_booking_lookup.md)–[R7](evidence/R7_out_of_scope_refusal.md), [evidence/README.md](evidence/README.md)) and verified in the automated E2E suite. Live Gemini `R1` passed before the latest clock/retry/schema updates; live Gemini verification of `R1`–`R7` (`R2`–`R7`) against the latest build requires local interactive execution. |
 | **4** | **One-Page Design Note** | **COMPLETE** | [submission/design-note.md](design-note.md) answers all three assignment questions grounded directly in implemented classes, guards, and tests. |
 | **5** | **3–4 Minute Demo Video** | **BLOCKED (Recording & Upload)** | [demo-script.md](demo/demo-script.md), [demo-runbook.md](demo/demo-runbook.md), and [demo-checklist.md](demo/demo-checklist.md) are ready. Actual `submission/demo/sunrise-hostel-concierge-demo.mp4` recording and external upload could not run here because no live `GOOGLE_API_KEY` or screen-capture tool is available in this headless environment. |
 
@@ -22,10 +22,10 @@ This checklist reflects verified repository status at the end of Phase 6. Each r
   ```powershell
   .\.venv\Scripts\python.exe -u -m pytest tests/unit tests/phase1_poc tests/integration -v
   ```
-- **Observed Result**: **`61 passed, 0 failed, 0 skipped` in `13.33s`**
+- **Observed Result**: **`68 passed, 0 failed, 0 skipped` in `30.19s`** (`39` ADK `plugins` deprecation warnings)
 - **Scope Distinction**:
-  - `tests/phase1_poc/`, `tests/unit/`, and `tests/integration/` execute deterministic offline verification against real MCP Streamable HTTP servers, SQLite `BEGIN IMMEDIATE` transactions, FastAPI HITL `/chat` + `/approvals`, ADK `Runner`, `AgentTool`, and `McpToolset`, using `BaseLlm` stubs (`ScriptedStubLlm`, `DeterministicConciergeLlm`) for agent turns.
-  - Live Gemini (`gemini-2.5-flash`) API evaluation was **not** executed in this environment (`GOOGLE_API_KEY` unset).
+  - `tests/phase1_poc/`, `tests/unit/`, and `tests/integration/` execute deterministic offline verification against real MCP Streamable HTTP servers, SQLite `BEGIN IMMEDIATE` transactions, FastAPI HITL `/chat` + `/approvals`, ADK `Runner`, `AgentTool`, and `McpToolset`, using `BaseLlm` stubs (`ScriptedStubLlm`, `DeterministicConciergeLlm`) for agent turns (including frozen `2026-12-07` `Asia/Kolkata` date resolution, duplicate/terminal retry blocking, changed-parameter retries bounded by existing budgets, single-use grants, and sanitized audit diagnostics).
+  - Live Gemini (`gemini-3.5-flash-lite`) `R1` passed prior to the latest clock/retry/schema/telemetry hardening updates; post-fix live Gemini verification for `R1`–`R7` (specifically `R2`–`R7`) has **not** yet been run in this environment.
 
 ---
 

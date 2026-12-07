@@ -3,8 +3,10 @@
 This directory contains captured execution traces for all seven reference prompts (`R1`–`R7`) executed as the authenticated guest in Room `305` (`guest_id: "G003"`, `Rohan Kapoor`).
 
 ## Execution Classification
-- **Captured Traces**: Produced by executing the full production application stack (`FastAPI -> ConciergeAgentRuntime -> ADK Runner / AgentTool -> McpToolset (HMAC Streamable HTTP) -> MCPServer -> SQLiteConciergeRepository`) using deterministic offline `DeterministicConciergeLlm` (`BaseLlm`) model stubs and a fixed `Asia/Kolkata` clock (`2026-12-07 08:30 IST`).
-- **Live Gemini Status**: **Pending** — live `GOOGLE_API_KEY` credentials are not configured in this build environment, so live Gemini evaluations were not executed and are not substituted here.
+- **Captured Traces (`R1`–`R7` below)**: Produced deterministically offline by executing the full application stack (`FastAPI -> ConciergeAgentRuntime -> ADK Runner / AgentTool -> McpToolset (HMAC Streamable HTTP) -> MCPServer -> SQLiteConciergeRepository`) with `DeterministicConciergeLlm` (`BaseLlm`) model stubs and a fixed `Asia/Kolkata` clock (`2026-12-07 08:30 IST`). All 7 reference prompt flows plus the `2026-12-08` `R2` format-recovery and `R3` kitchen-closed loop-prevention cases execute in [tests/integration/test_e2e_reference_prompts.py](../../tests/integration/test_e2e_reference_prompts.py), part of the **`68 passed, 0 failed, 0 skipped`** automated regression suite.
+- **Live Gemini Status**:
+  - **Pre-fix live `R1`**: Passed interactively against live Gemini `gemini-3.5-flash-lite` before the latest `Asia/Kolkata` clock injection, retry deduplication, MCP schema description, and audit telemetry fixes.
+  - **Post-fix live `R1`–`R7` (`R2`–`R7` in particular)**: **Not executed yet** against live Gemini after the latest updates. Do not treat the offline traces below as post-fix live Gemini verification; run `.\.venv\Scripts\python.exe -m src.app.api` locally with `.env` (`GOOGLE_API_KEY`) to capture live responses.
 
 ## How to Reproduce Offline Verification & Evidence
 Run the full deterministic suite (including `R1`–`R7` end-to-end tests in [tests/integration/test_e2e_reference_prompts.py](../../tests/integration/test_e2e_reference_prompts.py)):

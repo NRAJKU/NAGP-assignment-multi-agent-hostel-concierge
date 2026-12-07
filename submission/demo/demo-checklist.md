@@ -1,7 +1,7 @@
 # Demo Recording & Verification Checklist
 
 ## Environment Readiness (Local Recording Required)
-- [ ] Real `GOOGLE_API_KEY` added to `.env` (never committed).
+- [ ] Real `GOOGLE_API_KEY` added to `.env` with `CONCIERGE_MODEL=gemini-3.5-flash-lite` (never committed).
 - [ ] Four distinct `>= 16`-char secrets set in `.env`.
 - [ ] Fresh `runtime/concierge.db` seeded (`M001=8`, `M002=15`, `G003` `"checked-in"`).
 - [ ] FastAPI + MCP server healthy (`GET /ready` returns `status: "ready"`, `db_ok: true`).

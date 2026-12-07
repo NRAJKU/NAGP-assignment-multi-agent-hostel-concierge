@@ -36,7 +36,7 @@ flowchart LR
 
 ### 2.2 Repository Layout (Current vs. Planned Implementation)
 
-> **Current Status (Phase 5 Implemented)**: Phases 1–5 are implemented across `pyproject.toml`, `data/*.json`, `src/domain/`, `src/mcp_server/`, `src/app/`, `src/agents/`, and deterministic `tests/phase1_poc/`, `tests/unit/`, and `tests/integration/`. Live Gemini deliverables (`DEL-003`–`DEL-005`) and `README.md` completion remain planned for Phase 6.
+> **Current Status (Final Submission Ready — Offline Verified)**: All runtime layers (`src/domain/`, `src/mcp_server/`, `src/app/`, `src/agents/`), documentation (`docs/`, `README.md`, `.env.example`), deterministic suites (`tests/phase1_poc/`, `tests/unit/`, `tests/integration/`), and submission artifacts (`submission/`) are complete. Live Gemini (`R2`–`R7`) and screen-recorded MP4 (`submission/demo/sunrise-hostel-concierge-demo.mp4`) require local credentials/recording.
 
 ```text
 Hostel-Concierge/
@@ -44,13 +44,13 @@ Hostel-Concierge/
 ├── GEMINI.md                       # [Existing] Permanent coding & safety rules
 ├── README.md                       # [Existing] Repository overview
 ├── pyproject.toml                  # [Phase 2] Dependency pins & pytest config
-├── .gitignore                      # [Phase 2] Ignore venv, caches, runtime SQLite & logs
-├── .env.example                    # [Planned Phase 6] Env template (never commit .env)
+├── .gitignore                      # [Active] Ignore venv, caches, .env, runtime SQLite & logs
+├── .env.example                    # [Active] Env template including CONCIERGE_MODEL (never commit .env)
 ├── data/                           # [Phase 2] Canonical plain JSON seed fixtures
 │   ├── guests_bookings.json
 │   ├── menu.json
 │   └── kitchen_hours.json
-├── docs/                           # [Existing] Engineering specification
+├── docs/                           # [Active] Engineering & security specifications
 │   ├── requirements.md
 │   ├── architecture.md
 │   ├── tool-contracts.md
@@ -59,37 +59,37 @@ Hostel-Concierge/
 │   ├── test-strategy.md
 │   └── specification-change-log.md
 ├── src/
-│   ├── __init__.py                 # [Phase 2]
-│   ├── domain/                     # [Phase 2/4] Pure models, services & SQLite repository
+│   ├── __init__.py
+│   ├── domain/                     # Pure models, services & SQLite repository
 │   │   ├── __init__.py
 │   │   ├── models.py
 │   │   ├── repository.py           # aiosqlite ACID store (BEGIN IMMEDIATE), JSON seed loader & IdempotencyExecutionLog
 │   │   ├── booking_service.py      # Booking business validation & state updates
 │   │   └── kitchen_service.py      # Kitchen hours (Asia/Kolkata), menu, stock validation & order placement
-│   ├── app/                        # [Phase 4/5] FastAPI host, approval engine, config, context & guards
+│   ├── app/                        # FastAPI host, approval engine, config, context & guards
 │   │   ├── __init__.py
 │   │   ├── api.py                  # FastAPI lifespan, /health, /ready, /api/v1/sessions, /chat, /approvals
-│   │   ├── approval_manager.py     # Durable HITL pause/resume, atomic execution claims & MCP grant minting
+│   │   ├── approval_manager.py     # Durable HITL pause/resume, atomic execution claims, MCP grant minting & non-PII validation diagnostics
 │   │   ├── audit.py                # Structured JSON AuditLogger
-│   │   ├── config.py               # Typed AppSettings & BudgetConfig
-│   │   ├── context.py              # TrustedContext, RequestState, TrustedSessionStore & ContextVars
+│   │   ├── config.py               # Typed AppSettings (CONCIERGE_MODEL, CONCIERGE_TIMEZONE) & BudgetConfig
+│   │   ├── context.py              # TrustedContext, RequestState (with retry/refusal dedup), TrustedSessionStore & ContextVars
 │   │   └── guards.py               # BudgetTracker, ToolAuthorizationGuard & RoomIsolationGuard
-│   ├── agents/                     # [Phase 5] ADK multi-agent orchestration, specialists & callbacks
+│   ├── agents/                     # ADK multi-agent orchestration, specialists & callbacks
 │   │   ├── __init__.py
 │   │   ├── orchestrator.py         # OrchestratorAgent wrapping ONLY two AgentTools
 │   │   ├── specialists.py          # BookingSpecialist & KitchenSpecialist with filtered McpToolsets
-│   │   ├── callbacks.py            # ADK before/after model & tool callbacks (budgets, allow-lists, HITL)
-│   │   └── runtime.py              # ConciergeAgentRuntime (ADK App, ResumabilityConfig, Runner, SessionService)
-│   └── mcp_server/                 # [Phase 3] Secured MCP server & HMAC client wrappers wrapping src/domain
+│   │   ├── callbacks.py            # ADK callbacks: budgets, allow-lists, Asia/Kolkata clock context, retry/refusal dedup & HITL pause
+│   │   └── runtime.py              # ConciergeAgentRuntime (ADK App, ResumabilityConfig, Runner, SessionService, M1 repair)
+│   └── mcp_server/                 # Secured MCP server & HMAC client wrappers wrapping src/domain
 │       ├── __init__.py
 │       ├── client.py               # Per-specialist SpecialistMcpClient & create_specialist_mcp_toolset
 │       ├── security.py             # Dual-credential HMAC auth, NonceReplayCache & single-use ApprovalGrants
 │       └── server.py               # FastMCP / Starlette ASGI server exposing ONLY the 4 business tools
-└── tests/
-    ├── phase1_poc/                 # [Phase 1] ADK + MCP + HMAC compatibility proof (frozen baseline)
-    ├── unit/                       # [Phases 2-5] Mock data, domain, repository, guards & ADK wiring tests
-    ├── integration/                # [Phases 3-5] MCP protocol, FastAPI app layer & E2E R1-R7 deterministic tests
-    └── e2e/                        # [Planned Phase 6] Live Gemini evaluation captures
+├── tests/
+│   ├── phase1_poc/                 # [Phase 1] ADK + MCP + HMAC compatibility proof (frozen baseline)
+│   ├── unit/                       # Deterministic mock data, domain, repository, guards, clock & retry tests
+│   └── integration/                # Deterministic MCP protocol, FastAPI app layer & E2E R1-R7 tests
+└── submission/                     # Deliverable 3-5 package (design note, R1-R7 traces, demo runbook, checklist)
 ```
 
 ---
@@ -286,5 +286,5 @@ sequenceDiagram
 | **Callback Propagation Across `AgentTool`** | ADK `before_model_callback`, `before_tool_callback`, `ContextVar` | Verify whether ADK `AgentTool` runs the child specialist in the same `asyncio` task (preserving Python `ContextVar` for `TrustedContext` & `BudgetTracker`) or requires explicit propagation via ADK `InvocationContext` / session state. |
 | **Supported ADK Pause/Resume Mechanism** | **Primary**: ADK `App(resumability_config=ResumabilityConfig(is_resumable=True))` + `ToolContext.request_confirmation` <br>**Fallback**: Non-throwing structured `dict` return from `before_tool_callback` + `RequestState.paused_action_id` callback short-circuit | **Mandatory Phase 1 Compatibility Proof**: Run a minimal standalone PoC (`Orchestrator -> AgentTool(Specialist) -> McpToolset`) proving: (1) whether `adk_request_confirmation` bubbles cleanly out of `AgentTool` and resumes by `invocation_id`; (2) if `AgentTool` swallows/blocks bubbling, prove the structured `dict` callback-return + host short-circuit cleanly pauses the turn, preserves valid `function_call`/`function_response` pairs in `SessionService`, and supports subsequent `/chat` turns without Gemini history errors. **Never** raise an uncaught exception from `before_tool_callback` to abort ADK's event loop. |
 | **Python 3.14.5 Compatibility** | `.venv` has Python `3.14.5` | Verify `google-adk`, `mcp`, `pydantic`, `google-genai`, and `fastapi` install and pass basic import/async tests on Python `3.14.5` (or switch `.venv` to Python `3.12`/`3.13` if an upstream wheel fails). |
-| **Gemini Model Selection** | Google Gemini API (e.g., `gemini-2.5-flash` or `gemini-2.5-pro`) | Verify exact model ID supported by the user's Gemini API key / `google-genai` SDK during Phase 1 setup. |
+| **Gemini Model Selection** | Google Gemini API (default `gemini-3.5-flash-lite`, configurable via `CONCIERGE_MODEL`) | Use the bare Gemini model ID (without a `models/` prefix) expected by ADK `LLMRegistry` (`r'gemini-.*'`) and `google-genai`, verified against the user's Gemini API key. |
 | **Persistence Crash-Consistency (`[Finalized Phase 2 Decision]`)** | Plain JSON seed fixtures (`data/*.json`) + single SQLite runtime store (`runtime/concierge.db` via `aiosqlite`) | **Finalized**: `data/*.json` remain canonical plain JSON seed fixtures; runtime mutations (`bookings` without global `UNIQUE` on `room`, `menu_items`, `kitchen_orders`), `pending_actions`, and `idempotency_execution_log` share a single SQLite `BEGIN IMMEDIATE` ACID boundary (`aiosqlite` + `asyncio.Lock` + `WAL`), eliminating cross-file partial-write hazards. |

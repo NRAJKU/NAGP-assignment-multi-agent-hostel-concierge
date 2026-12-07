@@ -85,6 +85,17 @@ def _reserve_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+async def _build_budget_snapshot(budget_tracker: BudgetTracker, req_state: RequestState) -> dict[str, int]:
+    """Combines budget counters with non-breaking validation/proposal telemetry counts."""
+    return {
+        **await budget_tracker.snapshot(),
+        "validation_attempts": req_state.validation_attempts,
+        "validation_failures": req_state.validation_failures,
+        "proposals_created": req_state.proposals_created,
+        "duplicate_retries_blocked": req_state.duplicate_retries_blocked,
+    }
+
+
 async def _default_phase4_turn_handler(
     message: str,
     trusted_context: TrustedContext,
@@ -181,6 +192,7 @@ def create_app(
                 approval_manager=approval_manager,
                 audit_logger=audit_logger,
                 agent_models=agent_models,
+                clock=now_fn,
             )
 
         container = AppContainer(
@@ -492,7 +504,7 @@ def create_app(
                     "error_code": exc.error_code,
                     "dimension": exc.dimension,
                     "message": exc.message,
-                    "budget_snapshot": await budget_tracker.snapshot(),
+                    "budget_snapshot": await _build_budget_snapshot(budget_tracker, req_state),
                 }
 
         await container.session_store.append_event(
@@ -508,7 +520,7 @@ def create_app(
         )
         return {
             **response_data,
-            "budget_snapshot": await budget_tracker.snapshot(),
+            "budget_snapshot": await _build_budget_snapshot(budget_tracker, req_state),
         }
 
     return app

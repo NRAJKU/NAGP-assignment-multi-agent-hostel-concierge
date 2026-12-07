@@ -127,9 +127,9 @@ class TrustedContext:
 - **Survival Across Approval Pauses**:
   - When a `/chat` turn pauses at `PENDING_APPROVAL`, `PendingAction` persists a `budget_snapshot` of all counters consumed during validation (`model_calls`, `specialist_calls`, `tool_calls`).
   - While the session remains paused in `PENDING_APPROVAL`, blocked `/chat` reminders consume **0** model or tool budget.
-  - When the guest decides via `POST /api/v1/approvals/{action_id}`, execution runs under a separate, strictly bounded **`ApprovalExecutionBudget`** persisted on `PendingAction`:
-    - `MAX_EXECUTION_ATTEMPTS_PER_ACTION = 1` (single MCP `execute` call allowed per approved action; retries with the same `idempotency_key` never re-mutate).
-    - `MAX_APPROVAL_RESUME_MODEL_CALLS = 1` (if ADK `ResumabilityConfig` resumes the agent turn to format the final answer; `0` if Host formats confirmation directly).
+  - When the guest decides via `POST /api/v1/approvals/{action_id}`, execution runs under **`ApprovalExecutionBudget`** (`src/app/guards.py`):
+    - `MAX_EXECUTION_ATTEMPTS_PER_ACTION = 1` (`consume_execute_attempt`, enforced against `PendingAction.execution_attempts`; single MCP `execute` call allowed per approved action so retries never re-mutate).
+    - `MAX_APPROVAL_RESUME_MODEL_CALLS` (`consume_resume_model_call` on `ApprovalExecutionBudget`): **configured but currently unused** (`0` LLM calls occur during `/api/v1/approvals/{action_id}` execution because `ApprovalManager.decide_action` dispatches frozen, pre-validated arguments directly over MCP and returns a deterministic confirmation).
     - `0` additional mutating tool calls are permitted on resume.
 - **Thread / Async Concurrency Safety**: `BudgetTracker` protects all check-and-increment operations with an `asyncio.Lock` (so parallel tool calls or parallel specialist calls initiated by Gemini in a single turn cannot race past a cap!).
 
@@ -149,8 +149,8 @@ class TrustedContext:
 | **`request_booking_action` calls / request** | `MAX_CALLS_REQUEST_BOOKING_ACTION` | `2` | Prevents repeated validation/proposal loops. |
 | **`get_menu_and_status` calls / request** | `MAX_CALLS_GET_MENU_AND_STATUS` | `3` | Prevents repeated menu polling loops. |
 | **`place_kitchen_order` calls / request** | `MAX_CALLS_PLACE_KITCHEN_ORDER` | `2` | Prevents repeated order validation loops. |
-| **Execution attempts / approved action** | `MAX_EXECUTION_ATTEMPTS_PER_ACTION` | `1` | Bounds `/approvals/{action_id}` execution across pause/resume (`[Engineering Design Decision]`). |
-| **Model calls on approval resume** | `MAX_APPROVAL_RESUME_MODEL_CALLS` | `1` | Bounds optional ADK resume turn formatting after approval (`[Engineering Design Decision]`). |
+| **Execution attempts / approved action** | `MAX_EXECUTION_ATTEMPTS_PER_ACTION` | `1` | Bounds `/api/v1/approvals/{action_id}` execution attempts via `ApprovalExecutionBudget.consume_execute_attempt` (`[Engineering Design Decision]`). |
+| **Model calls on approval resume *(currently unused)*** | `MAX_APPROVAL_RESUME_MODEL_CALLS` | `1` | Defined in `BudgetConfig` / `ApprovalExecutionBudget.consume_resume_model_call` for optional future resume-turn LLM formatting, but **currently unused** (`/api/v1/approvals/{action_id}` executes frozen arguments deterministically with `0` LLM calls). |
 
 ### 5.3 Increment Semantics & Limit Exhaustion Behavior
 1. **Model Call Cap (`before_model_callback`)**:
@@ -202,4 +202,4 @@ All security-relevant and operational transitions emit structured JSON log recor
 | **SEC-T08** | Concurrent parallel tool/model calls exceeding budget cap (`asyncio.gather`). | `BudgetTracker` lock ensures exact cap enforcement; excess calls halt with `BudgetExceededError` and clear message. |
 | **SEC-T09** | Direct HTTP call to MCP server on `127.0.0.1:8001/mcp` with missing/invalid `X-Host-Signature`, valid signature with unauthorized `X-Host-Id` (anything other than `CONFIGURED_HOST_ID = "concierge-host"`), stale `X-Host-Timestamp`, duplicate `(host_id, nonce)`, concurrent duplicate nonces, replay near end of `±60s` window (`T + 115s` for `ts = T + 59s`), or post-TTL cleanup safety. | Rejected at MCP server middleware (`HMAC` + `CONFIGURED_HOST_ID` check + `NonceReplayCache`) with `401 HOST_AUTH_FAILED` / `HOST_REPLAY_DETECTED` and audit logged; atomic check-and-register ensures exactly 1 concurrent winner; expired cleanup never permits a still-valid replay; loopback alone never grants trust. |
 | **SEC-T10** | Network retry or simulated host crash during `EXECUTING` after MCP commit. | `IdempotencyExecutionLog` prevents duplicate mutation; recovery finalizes `COMPLETED` without executing twice. |
-| **SEC-T11** | Repeated `/approvals/{action_id}` calls or resume attempt exceeding `ApprovalExecutionBudget`. | Persisted `budget_snapshot` & `execution_attempts` cap (`1`) prevent budget reset or multiple executions across pause/resume. |
+| **SEC-T11** | Repeated `/api/v1/approvals/{action_id}` calls or retry execution attempts exceeding `ApprovalExecutionBudget`. | Persisted `budget_snapshot` & `execution_attempts` cap (`MAX_EXECUTION_ATTEMPTS_PER_ACTION = 1`) prevent budget reset or multiple executions across pause/resume (`0` LLM calls occur during approval execution). |

@@ -7,11 +7,13 @@ from collections.abc import Awaitable, Callable
 import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import os
 import socket
 import time
 from typing import Any, Literal
 import uuid
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -510,3 +512,27 @@ def create_app(
         }
 
     return app
+
+
+def create_app_from_env() -> FastAPI:
+    """Loads environment configuration (.env supported) and builds the runnable FastAPI host."""
+    load_dotenv()
+    settings = AppSettings.from_env()
+    manage_mcp = os.environ.get("CONCIERGE_MANAGE_MCP_SERVER", "true").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+    }
+    return create_app(settings=settings, manage_mcp_server=manage_mcp)
+
+
+def main() -> None:
+    """Runnable entry point for the Sunrise Hostel Concierge Trusted Application Host."""
+    load_dotenv()
+    host = os.environ.get("CONCIERGE_HOST", "127.0.0.1")
+    port = int(os.environ.get("CONCIERGE_PORT", "8000"))
+    uvicorn.run(create_app_from_env(), host=host, port=port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

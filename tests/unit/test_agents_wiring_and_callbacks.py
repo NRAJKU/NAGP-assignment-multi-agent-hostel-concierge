@@ -804,3 +804,21 @@ async def test_m1_partial_parallel_batch_repair_preserves_completed_sibling_and_
         assert booking.status == "checked-in"
         assert await container.repository.count_orders_for_guest("G003") == 0
         assert await container.repository.get_active_pending_action_for_session("sess_par_partial") is None
+
+
+def test_create_app_from_env_builds_runnable_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies the env-driven FastAPI host factory builds cleanly from configured env vars."""
+    from src.app.api import create_app_from_env
+
+    monkeypatch.setenv("CONCIERGE_DB_PATH", str(tmp_path / "env.db"))
+    monkeypatch.setenv("CONCIERGE_DATA_DIR", str(DATA_DIR))
+    monkeypatch.setenv("CONCIERGE_AUDIT_LOG_PATH", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setenv("MCP_HOST_SHARED_SECRET", "env-test-host-shared-secret-01")
+    monkeypatch.setenv("MCP_BOOKING_SPECIALIST_SECRET", "env-test-booking-secret-02")
+    monkeypatch.setenv("MCP_KITCHEN_SPECIALIST_SECRET", "env-test-kitchen-secret-03")
+    monkeypatch.setenv("MCP_APPROVAL_GRANT_SECRET", "env-test-approval-grant-secret-04")
+    monkeypatch.setenv("CONCIERGE_MANAGE_MCP_SERVER", "false")
+    app = create_app_from_env()
+    assert app.title == "Sunrise Hostel Concierge Host"

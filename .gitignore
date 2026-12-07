@@ -1,14 +1,17 @@
-# Secrets & environment
+# ==========================================
+# Secrets and environment files
+# ==========================================
 .env
 .env.*
 !.env.example
 
-# Runtime state, SQLite databases & logs
-*.jsonl
+*.pem
+*.key
+*.p12
+*.pfx
 
-# Local archives
-*.zip
-
+secrets/
+credentials/
 
 # ==========================================
 # Python virtual environments
@@ -26,8 +29,10 @@ __pycache__/
 *$py.class
 *.egg-info/
 .eggs/
-build/
-dist/
+
+# Root-level build output
+/build/
+/dist/
 
 # ==========================================
 # Testing and coverage artifacts
@@ -42,23 +47,11 @@ test-results/
 junit.xml
 
 # ==========================================
-# Environment variables and secrets
+# Runtime state, databases and logs
 # ==========================================
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-*.p12
-*.pfx
-secrets/
-credentials/
+/runtime/
+/logs/
 
-# ==========================================
-# Runtime data and databases
-# ==========================================
-runtime/
-logs/
 *.db
 *.db-*
 *.sqlite
@@ -66,6 +59,17 @@ logs/
 *.sqlite3-*
 *.wal
 *.shm
+
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.dump
+
+# Do not globally ignore *.jsonl.
+# Genuine execution evidence may use JSONL format.
 
 # ==========================================
 # IDE and editor files
@@ -86,22 +90,18 @@ desktop.ini
 $RECYCLE.BIN/
 
 # ==========================================
-# Temporary and diagnostic files
+# Local archives
 # ==========================================
-*.log
-*.tmp
-*.temp
-*.bak
-*.orig
-*.rej
-*.dump
+*.zip
 
 # ==========================================
-# Generated AI artifacts
+# Temporary and generated AI artifacts
+# Root-level directories only
 # ==========================================
-scratch/
-generated/
-artifacts/
+/scratch/
+/generated/
+/artifacts/
+
 *.prof
 *.trace
 
@@ -109,4 +109,4 @@ artifacts/
 # Assignment source material
 # Not part of final project deliverables
 # ==========================================
-Assignment-*.pdf
+/Assignment-*.pdf
